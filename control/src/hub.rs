@@ -89,7 +89,20 @@ struct Health {
     frozen_reason: Option<String>,
     recovering: bool,
     last_recover_try: Option<Instant>,
+    /// This engine run reached OK at least once (cleared by Start / re-provision, which reset
+    /// health). A later `reg_rejected` is then a refused re-REGISTER: `reg_refresh_failed`.
+    registered: bool,
 }
+
+/// Give-up budget for `reg_refresh_failed`. Asterisk reports a temporary rejection (e.g. 503 +
+/// Retry-After, honoured by its own retry timer) and a permanent one both as "Rejected", so
+/// the control plane can't tell them apart. A refusal of a *refresh* is the transient kind in
+/// practice: Telefonica DE answers an overloaded re-REGISTER with 503 Retry-After 390 while
+/// the binding it granted (3600 s, refreshed early) is still valid. The default
+/// interval x max (~2 min) stopped the engine before Asterisk's retry even ran; this covers a
+/// couple of such back-offs, then the freeze re-provisions once (it's NETWORK_RECOVERABLE;
+/// the fresh run starts unregistered, so a second rejection stays sticky).
+const REG_REFRESH_GRACE: Duration = Duration::from_secs(15 * 60);
 
 /// One MO-SMS submit report from an engine (notify.py `sms_report`, fed by the Asterisk fork's
 /// VOWIFI_SMS_REPORT): the SMSC's RP-ACK / RP-ERROR, or a SIP failure of the MO MESSAGE.
@@ -130,8 +143,14 @@ pub enum Preflight {
 
 /// Reason codes that are likely transient network/DNS problems: after freeze + stop the
 /// poller probes the ePDG and re-provisions once it resolves. Permanent faults (SIM auth, not
-/// authorized, proposal, PIN, reg reject) stay sticky.
-pub const NETWORK_RECOVERABLE: &[&str] = &["epdg_unresolved", "tunnel_network", "tunnel_setup"];
+/// authorized, proposal, PIN, reg reject of a fresh run) stay sticky; a refused re-REGISTER
+/// (`reg_refresh_failed`, see REG_REFRESH_GRACE) gets one re-provision.
+pub const NETWORK_RECOVERABLE: &[&str] = &[
+    "epdg_unresolved",
+    "tunnel_network",
+    "tunnel_setup",
+    "reg_refresh_failed",
+];
 
 pub struct Hub {
     ami: tokio::sync::Mutex<HashMap<String, Arc<AmiClient>>>,
@@ -381,7 +400,13 @@ impl Hub {
         };
 
         if st.state == State::Ok {
-            self.reset_health(iid);
+            lock(&self.health).insert(
+                iid.to_string(),
+                Health {
+                    registered: true,
+                    ..Health::default()
+                },
+            );
             st.retry = Some(json!({"count": 0, "max": rmax}));
             return st;
         }
@@ -438,14 +463,23 @@ impl Hub {
             }
             _ => {}
         }
+        if st.code() == "reg_rejected" && snapshot.registered {
+            st.reason_code = Some("reg_refresh_failed".into());
+            st.reason = Some(status::reason("reg_refresh_failed").into());
+        }
         // EPDG_UNRESOLVED / TUNNEL_DOWN / REGISTERING: the engine retries internally; bound the
         // total time, then give up (network-class freezes can still auto-recover).
+        let budget = if st.code() == "reg_refresh_failed" {
+            REG_REFRESH_GRACE.max(interval * rmax as u32)
+        } else {
+            interval * rmax as u32
+        };
         let (elapsed, freeze) = {
             let mut h = lock(&self.health);
             let e = h.entry(iid.to_string()).or_default();
             let start = *e.fail_start.get_or_insert_with(Instant::now);
             let elapsed = start.elapsed();
-            let freeze = elapsed >= interval * rmax as u32;
+            let freeze = elapsed >= budget;
             if freeze {
                 e.frozen_code = st.reason_code.clone();
                 e.frozen_reason = st.reason.clone();
@@ -466,7 +500,8 @@ impl Hub {
             let retrying = NETWORK_RECOVERABLE.contains(&st.code()) && auto_recover;
             return frozen(&h, &st, retrying);
         }
-        let count = ((elapsed.as_secs() / rint as u64) as i64 + 1).min(rmax);
+        // Spread the counter over the budget (the refresh grace is longer than interval x max).
+        let count = ((elapsed.as_secs_f64() / budget.as_secs_f64() * rmax as f64) as i64 + 1).min(rmax);
         st.retry = Some(json!({"count": count, "max": rmax}));
         st
     }
