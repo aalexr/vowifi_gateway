@@ -33,8 +33,8 @@ fn self_signed(cert_path: &Path, key_path: &Path) -> anyhow::Result<()> {
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::pkcs8::EncodePrivateKey;
 
-    let key =
-        rsa::RsaPrivateKey::new(&mut rand_core06::OsRng, 2048).context("RSA key generation")?;
+    // Explicit 2048 bits (rsa's own default is 3072) for the older SIP clients noted above.
+    let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).context("RSA key generation")?;
     let pkcs8 = key.to_pkcs8_der().context("PKCS#8 encode")?;
     let der = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec());
     let kp = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&der, &rcgen::PKCS_RSA_SHA256)
@@ -145,4 +145,39 @@ fn dual_stack(port: u16) -> std::io::Result<std::net::TcpListener> {
     s.listen(1024)?;
     s.set_nonblocking(true)?;
     Ok(s.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The generated pair must be what main.rs feeds rustls: a PKCS#1 RSA key (Asterisk reads
+    /// the same file) that matches the certificate, key file private to the user.
+    #[test]
+    fn self_signed_pair_loads_in_rustls() {
+        let dir = std::env::temp_dir().join(format!("vowifi-cert-test-{}", std::process::id()));
+        let (crt, key) = (dir.join("self-signed.crt"), dir.join("self-signed.key"));
+        super::self_signed(&crt, &key).expect("generate");
+
+        let key_pem = std::fs::read_to_string(&key).unwrap();
+        assert!(key_pem.starts_with("-----BEGIN RSA PRIVATE KEY-----"));
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(&crt)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let pk = PrivateKeyDer::from_pem_file(&key).unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, pk)
+            .expect("rustls accepts the pair");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
