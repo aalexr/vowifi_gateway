@@ -97,8 +97,10 @@ struct Health {
 /// Give-up budget for `reg_refresh_failed`. Asterisk reports a temporary rejection (e.g. 503 +
 /// Retry-After, honoured by its own retry timer) and a permanent one both as "Rejected", so
 /// the control plane can't tell them apart. A refusal of a *refresh* is the transient kind in
-/// practice: Telefonica DE answers an overloaded re-REGISTER with 503 Retry-After 390 while
-/// the binding it granted (3600 s, refreshed early) is still valid. The default
+/// practice: Telefonica DE answered 503 + Retry-After (390 s seen) while the binding it granted
+/// (3600 s, refreshed early) was still valid. That was every refresh that repeated the initial
+/// Security-Client; the engine's re-REGISTER now offers new SAs (Asterisk fork), so this grace
+/// is the safety net for whatever other refusal still occurs. The default
 /// interval x max (~2 min) stopped the engine before Asterisk's retry even ran; this covers a
 /// couple of such back-offs, then the freeze re-provisions once (it's NETWORK_RECOVERABLE;
 /// the fresh run starts unregistered, so a second rejection stays sticky).
@@ -631,8 +633,8 @@ impl Hub {
     /// Learn the registered MSISDN from the REGISTER 200 OK's P-Associated-URI, which the engine's
     /// Asterisk stores in astdb volte/pau (fork patch VOWIFI_PAU_DB). It is there before the line
     /// reaches OK, so no re-REGISTER is needed (a forced one right after the initial REGISTER can
-    /// be rate-limited by the IMS: Telefonica DE answers 503 + Retry-After, which then reads as
-    /// reg_rejected). Attempts are capped by the poller.
+    /// be refused by the IMS: Telefonica DE answered 503 + Retry-After to re-REGISTERs that
+    /// repeated the initial Security-Client, which then read as reg_rejected). Attempts are capped by the poller.
     async fn learn_msisdn(self: &Arc<Self>, iid: &str) {
         let pau = match self.ami_for(iid).await {
             Some(ami) => ami.db_get("volte", "pau").await,
