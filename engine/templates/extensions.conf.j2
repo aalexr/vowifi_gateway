@@ -75,8 +75,10 @@ same => n,Return()
 ; phone-like codec order EVS (EVS images only), AMR-WB, AMR (render.py). Without it chan_pjsip puts the calling client's codecs
 ; first (G722, PCMU, PCMA, then EVS/AMR-WB/AMR), which no phone does: an iPhone offers EVS,
 ; AMR-WB, AMR only (TS 26.114), and the far end / interworking gateway picks from the front.
+; IMS_OFFER (from-local) is that order, with the calling client's codec moved to the front
+; when it is a carrier codec (pass-through, see [from-local]).
 [ims_offer]
-exten => s,1,Set(PJSIP_MEDIA_OFFER(audio)={{ ims_codecs | join(',') }})
+exten => s,1,Set(PJSIP_MEDIA_OFFER(audio)=${IF($["${IMS_OFFER}" != ""]?${IMS_OFFER}:{{ ims_codecs | join(',') }})})
 same => n,Return()
 
 ; Dial U() subroutines: run on the answered callee channel, record its negotiated SDP on the
@@ -86,7 +88,47 @@ same => n,Return()
 ; cl = the local client's answer.
 [codec_mt_answered]
 exten => s,1,Set(MASTER_CHANNEL(CLIENT_SDP)=${CHANNEL(pjsip,remote_sdp_codecs)})
+{% if passthru_codecs %}
+; Pass-through: when the client that answered uses a carrier codec, answer the carrier with
+; that codec first, so both legs share one format and Asterisk relays the frames without
+; transcoding (e.g. AMR-WB client: AMR-WB end to end instead of EVS<->AMR-WB). Possible
+; because the carrier's answer is still unsent: O2 DE etc. get a 180 without SDP and the
+; answer goes in the 200 OK, after this. Where an early answer (183, preconditions) already
+; fixed the codec, PJSIP_ANSWER_PREFER (fork) does nothing. CLIENT_CODEC: the client leg's
+; codec, i.e. the first of the local endpoints' allow order in the client's answer
+; (codec_prefs_incoming_answer=prefer:configured).
+same => n,Set(CODECS=${CHANNEL(pjsip,remote_sdp_codecs)})
+same => n,Gosub(client_codec,s,1)
+same => n,ExecIf($["${GOSUB_RETVAL}" != ""]?Set(MASTER_CHANNEL(PJSIP_ANSWER_PREFER(audio))=${GOSUB_RETVAL}))
+{% endif %}
 same => n,Return()
+
+{% if passthru_codecs %}
+; Gosub(client_codec,s,1) with CODECS = a client's SDP codec list as CHANNEL(pjsip,
+; remote_sdp_codecs) gives it ("AMR-WB/16000,G722/8000,..."; a variable, not a Gosub argument,
+; because of the commas). Returns the Asterisk name of the
+; carrier codec the client leg will run, or "" when that is not a carrier codec. The client
+; leg takes the first codec of the local allow order (pjsip.conf endpoint-local: amrwb, g722,
+; ulaw, alaw, opus, amr) that the client lists, so AMR-WB wins whenever listed and AMR only
+; when none of the others is.
+[client_codec]
+{% if 'amrwb' in passthru_codecs %}
+exten => s,1,GotoIf($[${REGEX("(^|,)AMR-WB/" ${CODECS})}]?amrwb)
+{% else %}
+exten => s,1,NoOp()
+{% endif %}
+{% if 'amr' in passthru_codecs %}
+same => n,GotoIf($[${REGEX("(^|,)(AMR-WB|G722|PCMU|PCMA|[Oo][Pp][Uu][Ss])/" ${CODECS})}]?none)
+same => n,GotoIf($[${REGEX("(^|,)AMR/" ${CODECS})}]?amr)
+{% endif %}
+same => n(none),Return()
+{% if 'amrwb' in passthru_codecs %}
+same => n(amrwb),Return(amrwb)
+{% endif %}
+{% if 'amr' in passthru_codecs %}
+same => n(amr),Return(amr)
+{% endif %}
+{% endif %}
 
 [codec_mo_answered]
 exten => s,1,Set(MASTER_CHANNEL(CARRIER_SDP)=${CHANNEL(pjsip,remote_sdp_codecs)})
@@ -128,6 +170,23 @@ same => n(done),Hangup()
 same => n,Set(DEST=${IF($["${EXTEN:0:2}" = "00"]?+${EXTEN:2}:${EXTEN})})
 {% endif %}same => n,Set(CALLPEER={{ dest }})
 same => n,TrySystem(/usr/local/bin/notify.py call_out "{{ dest }}" &)
+{% if passthru_codecs %}
+; Pass-through: when the client's codec is a carrier codec (an AMR-WB client), offer that
+; codec to the carrier first and leave EVS out, so both legs share one format and Asterisk
+; relays the frames without transcoding. Moving it to the front alone is not enough: O2 DE
+; answered EVS only to an AMR-WB, EVS, AMR offer (2026-12-07). The other carrier codecs stay
+; as fallbacks (AMR for circuit-switched interworking). EVS stays in the offer, behind the
+; client's codec, when the client also offers Opus: that leg can carry the wider band of an
+; EVS call, so there is something to gain from transcoding. Inherited (_) by the carrier
+; channel, where [ims_offer] applies it.
+same => n,Set(CODECS=${CHANNEL(pjsip,remote_sdp_codecs)})
+same => n,Gosub(client_codec,s,1)
+same => n,Set(CLIENT_OPUS=${REGEX("(^|,)[Oo][Pp][Uu][Ss]/" ${CODECS})})
+{% for c in passthru_codecs %}
+same => n,ExecIf($["${GOSUB_RETVAL}" = "{{ c }}" & ${CLIENT_OPUS}]?Set(_IMS_OFFER={{ ([c] + ims_codecs | reject('equalto', c) | list) | join(',') }}))
+same => n,ExecIf($["${GOSUB_RETVAL}" = "{{ c }}" & !${CLIENT_OPUS}]?Set(_IMS_OFFER={{ ([c] + ims_codecs | reject('equalto', c) | reject('equalto', 'vevs') | list) | join(',') }}))
+{% endfor %}
+{% endif %}
 ; Ring timeout {{ ring_timeout }}s (configurable): if the callee never answers, Asterisk
 ; CANCELs the outbound INVITE at this deadline instead of leaving it open. The carrier keeps
 ; the early dialog alive and RE-ALERTS the callee (repeated 180 Ringing) for as long as our
