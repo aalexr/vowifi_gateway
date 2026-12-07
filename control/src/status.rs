@@ -79,8 +79,8 @@ pub fn reason(code: &str) -> &'static str {
             "Can't register to the carrier's IMS (authentication or provisioning issue)."
         }
         "reg_refresh_failed" => {
-            "The carrier's IMS refused to renew the registration (often a temporary \
-                                 overload: 503 + Retry-After)."
+            "The carrier's IMS refused to renew the registration (e.g. 503 + \
+                                 Retry-After); the engine retries on its own first."
         }
         "ims_rejected" => {
             "The carrier's IMS accepted the registration but then removed it again \
