@@ -119,6 +119,9 @@ _IMS_CODEC_ASTERISK = {"evs": "vevs"}
 # iPhones send; bw_value only enables the b= lines and covers codecs it can't size. 41 =
 # AMR-WB 23.85 over IPv4, 49 = EVS 24.4 over IPv6; the largest of the offered codecs is used.
 _IMS_CODEC_BW = {"evs": 49, "amrwb": 41, "amr": 41}
+# Carrier codecs that are also in the local SIP clients' allow list (pjsip.conf.j2
+# endpoint-local; same Asterisk names). Keep in step with that list.
+_LOCAL_CARRIER_CODECS = ("amrwb", "amr")
 
 
 def evs_available() -> bool:
@@ -143,6 +146,10 @@ def _ims_codec_ctx(evs_ok=None) -> dict:
         # Asterisk codec names, for allow= (pjsip.conf.j2) and the MO offer (extensions.conf.j2)
         "ims_codecs": [_IMS_CODEC_ASTERISK.get(c, c) for c in codecs],
         "ims_bw": max(_IMS_CODEC_BW[c] for c in codecs),
+        # Carrier codecs the local SIP clients can also run (pjsip.conf.j2 endpoint-local):
+        # when a client uses one, the carrier leg is steered to it so the call is bridged
+        # without transcoding (extensions.conf.j2 [client_codec]).
+        "passthru_codecs": [c for c in codecs if c in _LOCAL_CARRIER_CODECS],
     }
 
 

@@ -209,8 +209,8 @@ disallow=all
 ; call, the wideband codecs stay first for SIP clients. G.722 and PCM negotiate
 ; telephone-event/8000 (G.722's RTP clock is 8000 per RFC 3551), AMR-WB telephone-event/16000;
 ; a client without either falls back to SIP INFO (dtmf_mode=auto_info below). Opus and AMR stay
-; as fallbacks for clients that offer nothing else. Keep this list in step with [local_offer] in
-; extensions.conf.
+; as fallbacks for clients that offer nothing else. Keep this list in step with [local_offer] and
+; [client_codec] in extensions.conf and _LOCAL_CARRIER_CODECS in render.py.
 allow=amrwb
 allow=g722
 allow=ulaw
