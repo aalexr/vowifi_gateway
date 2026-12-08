@@ -1,8 +1,0 @@
-# Plugins for HTML imports served by dev.ts (build.ts passes the same ones to Bun.build).
-[serve.static]
-plugins = ["bun-plugin-tailwind", "./preact-alias.ts"]
-
-# Peer deps (react / react-dom, wanted by react-router and lucide-react) are served by
-# preact/compat through preact-alias.ts, so do not install the real React.
-[install]
-peer = false

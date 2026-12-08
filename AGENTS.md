@@ -13,7 +13,7 @@ server, with SMS and eSIM (lpac) management. Two planes:
 | Plane | Where | What |
 |-------|-------|------|
 | **engine** (one container per SIM) | `engine/` | `swu_ike.py` (pure-Python SWu IKEv2 + EAP-AKA + userspace ESP on `ipsec0`), sysmocom Asterisk (IMS PJSIP), USIM bridges (`pin_keeper.py`, `ami_usim.py`), `notify.py` event hook |
-| **control** (singleton) | `control/` + `webui/` | Rust manager (axum/tokio; Docker-compatible API client against the user's Podman socket, PC/SC via the `pcsc` crate, SQLite via rusqlite, PAM via libpam at runtime) + Preact (via `preact/compat`)/Tailwind WebUI, bundled with Bun, served by the manager |
+| **control** (singleton) | `control/` + `webui/` | Rust manager (axum/tokio; Docker-compatible API client against the user's Podman socket, PC/SC via the `pcsc` crate, SQLite via rusqlite, PAM via libpam at runtime) + Preact (via `preact/compat`)/Vite/Tailwind WebUI served by the manager |
 
 Everything runs **rootless** under the installing user: the control plane is a native binary (`control/bin/vowifi-control`, built by `install.sh` with a per-user rustup toolchain) +
 `vowifi-control` **`systemd --user`** service (lingering for boot), engines run in that user's
@@ -36,7 +36,7 @@ containerized control plane (both were removed; `install.sh install` migrates su
 - Asterisk changes live in the fork [aalexr/asterisk](https://github.com/aalexr/asterisk), branch `vowifi/20.7.0` (sysmocom/20.7.0 + our commits); `engine/Containerfile` builds it pinned by SHA (`ASTERISK_REF`). Commit there, then bump `ASTERISK_REF`.
 - `engine/evs/` — opt-in EVS codec: `libvocal_evs.c` shim (API in `vocal.h`) over the 3GPP TS 26.443 reference, `build-libvocal.sh` (downloads the 3GPP code at build time; image build arg `EVS_CODEC=1`), `test_libvocal.c` offline round trip. **Never commit or vendor 3GPP EVS source** (patent-pool licensed; README Codecs → EVS).
 - `patches/ccid/*.patch` — opt-in host CCID driver patches (`install.sh patch|patch2|patchall`).
-- `webui/src/views/*.tsx` — one file per tab; `webui/src/components/<group>/` — one file per component (plus `utils.ts`/`constants.ts` helpers) grouped by owning view (`dashboard`, `esim`, `settings`, `simconfig`, `softphone`) or `common` for shared ones; `api.ts` = fetch/WS helpers; `softphone.ts` = JsSIP wrapper. TypeScript (`bun run typecheck`). Tooling: `build.ts` (production bundle), `dev.ts` (dev server + `/api`/`/ws` proxy), `preact-alias.ts` (Bun plugin), `bunfig.toml` (dev-server plugins).
+- `webui/src/views/*.tsx` — one file per tab; `webui/src/components/<group>/` — one file per component (plus `utils.ts`/`constants.ts` helpers) grouped by owning view (`dashboard`, `esim`, `settings`, `simconfig`, `softphone`) or `common` for shared ones; `api.ts` = fetch/WS helpers; `softphone.ts` = JsSIP wrapper. TypeScript (`npm run typecheck`).
 - `data/` — runtime state (configs, SQLite, logs, certs, saved PINs/secrets). **Gitignored; never commit its contents.**
 
 ## Build, run, verify
@@ -50,8 +50,8 @@ cd control && cargo build --release && cargo test && cargo clippy
 # Engine scripts: Python syntax check
 python3 -m py_compile engine/*.py
 
-# WebUI build (catches JSX/import errors; Bun >= 1.3, see BUN_MIN in install.sh)
-cd webui && bun install --frozen-lockfile && bun run build
+# WebUI build (catches JSX/import errors; host Node >= 26 LTS, see NODE_MIN in install.sh)
+cd webui && npm ci && npm run build
 
 # Shell scripts
 bash -n install.sh engine/entrypoint.sh
@@ -65,7 +65,7 @@ agent. Don't claim end-to-end verification you couldn't do; say what was checked
 
 Dev loops (see README **Development**):
 - Control plane by hand: `cd control && VOWIFI_DATA=../data cargo run --release`. Read-only live probes: `VOWIFI_DATA=../data VOWIFI_LIVE_IID=<id> cargo test live_ -- --ignored --nocapture` (keep them read-only: no APDUs, no container create/stop).
-- WebUI: `cd webui && bun run dev` (http://localhost:5173; proxies `/api` and `/ws` to `VOWIFI_DEV_API`, default `https://localhost:8443`).
+- WebUI: `cd webui && npm run dev` (proxies `/api` and `/ws` to `VOWIFI_DEV_API`, default `https://localhost:8443`).
 - Engine scripts without rebuild: give the control plane `VOWIFI_DEV_MOUNTS=1` via a user drop-in (README **Development**), then `podman restart vowifi-engine-<id>`. Mounted scripts need their executable bit (git mode 100755).
 - Installed system: `./install.sh restart` (control), `./install.sh reload [--engines]` — never as root; `install.sh` refuses root and calls `sudo` itself (`as_root`) only for one-time host setup (packages, pcscd, polkit rule, firewalld, lingering, SELinux label). `reload`/start/stop/status/logs must stay root-free.
 
@@ -92,8 +92,8 @@ systemd, firewalld or the user's Podman containers unless the user asks — they
 - Rust (control): a `//!` module doc at the top of each file describing purpose and contract, `tracing` for logs, explanatory comments for protocol/hardware quirks. Blocking work (PC/SC, SQLite, PAM, file IO) goes through `hub::blocking` (spawn_blocking), never directly on an async worker. Keep the JSON contract with the WebUI/engines byte-compatible (`{"detail": ...}` errors, field names). `cargo clippy` must stay clean; no rustfmt config is enforced, match the surrounding file.
 - Python (engine scripts): module docstring at top describing purpose and contract (`"""name.py - ..."""`), `from __future__ import annotations`, stdlib `logging` with `vowifi.*` logger names. No formatter is enforced; match the surrounding file.
 - Engine scripts are standalone executables (`#!/usr/bin/env python3`), installed to `/usr/local/bin` in the image; keep their dependencies within what `engine/Containerfile` installs.
-- New control-plane deps go in `control/Cargo.toml` (commit `Cargo.lock`; `install.sh` builds with `--locked`); new WebUI deps via `bun add` in `webui/` (commit `bun.lock`).
-- WebUI: function components + hooks written against the React API but run on **Preact** (`react`/`react-dom` are aliased to `preact/compat` by `preact-alias.ts` for the bundler, which also covers imports inside node_modules, and by `tsconfig.json` `paths` for types; keep the two in step; don't add `react` deps or React-19-only APIs, and read input values via `e.currentTarget` — Preact types `e.target` as a bare `EventTarget`), Tailwind v4 utility classes, light and dark themes both supported — check both.
+- New control-plane deps go in `control/Cargo.toml` (commit `Cargo.lock`; `install.sh` builds with `--locked`); new WebUI deps in `webui/package.json` (commit `package-lock.json`). `webui/.npmrc` sets `ignore-scripts=true`: prefer deps that ship prebuilt binaries over ones needing an install script.
+- WebUI: function components + hooks written against the React API but run on **Preact** (`react`/`react-dom` are aliased to `preact/compat` in `vite.config.js` and `tsconfig.json`; don't add `react` deps or React-19-only APIs, and read input values via `e.currentTarget` — Preact types `e.target` as a bare `EventTarget`), Tailwind v4 utility classes, light and dark themes both supported — check both.
 
 ## Commits & PRs
 
