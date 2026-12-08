@@ -9,7 +9,7 @@
 #     (forced NAT-T, per-engine IKE source ports — see control/src/engine.rs);
 #   - lingering is enabled so both start at boot without a login; the user podman-restart.service
 #     brings the engines back.
-# The WebUI is compiled with Bun (>= BUN_MIN), installed per user into ~/.bun if missing.
+# The WebUI is compiled with the host's Node.js (>= NODE_MIN, the current LTS line), which you install.
 #
 # Shared with the host:
 #   - host pcscd owns the reader; containers are its clients over /run/pcscd. pcsc-lite is
@@ -67,10 +67,9 @@ VOWIFI_ADVERTISE_ADDR="${VOWIFI_ADVERTISE_ADDR:-}"
 # Fully qualified: podman stores locally built images under localhost/.
 ENGINE_IMAGE="localhost/vowifi/engine"
 ENGINE_PREFIX="vowifi-engine-"
-# Oldest Bun that builds the WebUI (keep webui/package.json "engines" in step). Per-user, like
-# rustup: installed on first use into BUN_INSTALL (ensure_bun); an existing Bun on PATH is reused.
-BUN_MIN=1.3
-BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+# Oldest Node.js major that builds the WebUI: the current LTS line (keep webui/package.json
+# "engines" and webui/.nvmrc in step). Node is a host prerequisite — install.sh doesn't install it.
+NODE_MIN=26
 
 # The control plane: built with cargo, installed to control/bin (its own dir, so the SELinux
 # label below covers it and a rebuild never swaps the binary of the running service mid-flight).
@@ -613,57 +612,21 @@ ensure_engine_image() {
   info "engine image built"
 }
 
-# Bun's release asset for this host (bun-linux-<arch>[-baseline][-musl]), empty if Bun ships
-# none (32-bit ARM, …). "baseline" is the build for x86-64 CPUs without AVX2.
-bun_asset() {
-  case "$(uname -m)" in
-    x86_64|amd64)  arch=x64; grep -qw avx2 /proc/cpuinfo 2>/dev/null || arch=x64-baseline ;;
-    aarch64|arm64) arch=aarch64 ;;
-    *) return 0 ;;
-  esac
-  libc=""
-  { ldd --version 2>&1 | grep -qi musl; } && libc=-musl
-  echo "bun-linux-$arch$libc"
+# The host's Node.js + npm, >= NODE_MIN. Not installed for you: distro packages usually lag the
+# LTS line, so pick the source yourself (distro package if new enough, nodejs.org, nvm/fnm…).
+ensure_node() {
+  hint="install Node.js $NODE_MIN LTS or newer (distro package if it is new enough, https://nodejs.org, or nvm/fnm) and re-run"
+  have node && have npm || die "Node.js + npm are needed to build the WebUI — $hint"
+  node_ver=$(node --version 2>/dev/null | sed 's/^v//')
+  version_ge "${node_ver:-0}" "$NODE_MIN" || die "Node.js ${node_ver:-?} is too old to build the WebUI (need >= $NODE_MIN) — $hint"
 }
 
-# The user's Bun (>= BUN_MIN), which builds the WebUI. Installed on first use from the official
-# release zip into $BUN_INSTALL (no root, no shell-profile edits); upgraded when older.
-ensure_bun() {
-  PATH="$BUN_INSTALL/bin:$PATH"; export PATH
-  if ! have bun; then
-    asset=$(bun_asset)
-    [ -n "$asset" ] || die "Bun has no build for $(uname -m), so the WebUI can't be built here — build webui/dist on an x86-64 or arm64 machine (cd webui && bun install && bun run build) and copy it to $WEBUI_DIST"
-    have curl && have unzip || die "curl and unzip are needed to install Bun — run: $0 install"
-    info "installing Bun for $ME ($asset, into $BUN_INSTALL)…"
-    tmp=$(mktemp -d)
-    curl --proto '=https' --tlsv1.2 -fsSLo "$tmp/bun.zip" \
-      "https://github.com/oven-sh/bun/releases/latest/download/$asset.zip" || die "could not download Bun"
-    unzip -q "$tmp/bun.zip" -d "$tmp" || die "could not unpack Bun"
-    mkdir -p "$BUN_INSTALL/bin"
-    install -m 755 "$tmp/$asset/bun" "$BUN_INSTALL/bin/bun" || die "could not install Bun"
-    ln -sf bun "$BUN_INSTALL/bin/bunx"
-    rm -rf "$tmp"
-  fi
-  bun_ver=$(bun --version 2>/dev/null)
-  if [ -z "$bun_ver" ] || ! version_ge "$bun_ver" "$BUN_MIN"; then
-    info "upgrading Bun (have ${bun_ver:-none}, need >= $BUN_MIN)…"
-    bun upgrade >/dev/null || die "could not upgrade Bun — update it yourself (bun upgrade) and re-run"
-    bun_ver=$(bun --version 2>/dev/null)
-  fi
-}
-
-# Compile the Preact WebUI to webui/dist with Bun. node_modules is removed first, so a stale or
-# other-arch one left in the checkout doesn't leak into the build. On a host Bun has no build
-# for, an existing dist (built elsewhere) is kept.
+# Compile the Preact WebUI to webui/dist with the host's Node. `npm ci` starts from a clean
+# node_modules, so a stale or other-arch one left in the checkout doesn't leak into the build.
 build_webui() {
-  if [ -z "$(bun_asset)" ] && ! have bun && [ -f "$WEBUI_DIST/index.html" ]; then
-    warn "Bun has no build for $(uname -m) — keeping the existing $WEBUI_DIST (rebuild it elsewhere after WebUI changes)"
-    return
-  fi
-  ensure_bun
-  info "building WebUI (webui/dist) with Bun $bun_ver…"
-  ( cd "$REPO_DIR/webui" && rm -rf node_modules && bun install --frozen-lockfile && bun run build ) \
-    || die "WebUI build failed"
+  ensure_node
+  info "building WebUI (webui/dist) with Node.js $node_ver…"
+  ( cd "$REPO_DIR/webui" && npm ci --no-audit --no-fund && npm run build ) || die "WebUI build failed"
   [ -f "$WEBUI_DIST/index.html" ] || die "WebUI build produced no dist/index.html"
   info "WebUI built at $WEBUI_DIST"
 }
@@ -672,26 +635,25 @@ build_webui() {
 # Host packages the control plane BUILD needs: a C toolchain (the Rust linker driver, plus the
 # bundled SQLite and ring's assembly), pkg-config + the pcsc-lite client headers the PC/SC crate
 # links against (from our source build if we did one, else the distro -dev package, whose
-# version already matches the pin since ensure_pcscd aligned it), and curl + unzip for rustup and
-# Bun (ensure_bun). Rust
+# version already matches the pin since ensure_pcscd aligned it), and curl for rustup. Rust
 # itself comes from rustup, per user (ensure_rust): distro toolchains are often older than
 # RUST_MIN. At runtime the binary only needs libpcsclite + libpam (both already on the host).
 ensure_control_deps() {
-  info "installing control-plane and WebUI build dependencies (C toolchain, pkg-config, pcsc-lite headers, curl, unzip)…"
+  info "installing control-plane build dependencies (C toolchain, pkg-config, pcsc-lite headers, curl)…"
   if   have apt-get; then
-    pkg_install gcc libc6-dev pkg-config curl unzip ca-certificates
+    pkg_install gcc libc6-dev pkg-config curl ca-certificates
     if [ "$PCSC_SOURCE_BUILT" = 0 ] && [ ! -f /usr/include/PCSC/pcsclite.h ]; then pkg_install libpcsclite-dev; fi
   elif have dnf || have yum; then
-    pkg_install gcc pkgconf-pkg-config curl unzip
+    pkg_install gcc pkgconf-pkg-config curl
     if [ "$PCSC_SOURCE_BUILT" = 0 ] && [ ! -f /usr/include/PCSC/pcsclite.h ]; then pkg_install pcsc-lite-devel; fi
   elif have pacman;  then
-    pkg_install gcc pkgconf curl unzip
+    pkg_install gcc pkgconf curl
     if [ "$PCSC_SOURCE_BUILT" = 0 ] && [ ! -f /usr/include/PCSC/pcsclite.h ]; then pkg_install pcsclite; fi
   elif have zypper;  then
-    pkg_install gcc pkg-config curl unzip
+    pkg_install gcc pkg-config curl
     if [ "$PCSC_SOURCE_BUILT" = 0 ] && [ ! -f /usr/include/PCSC/pcsclite.h ]; then pkg_install pcsc-lite-devel; fi
   elif have apk;     then
-    pkg_install gcc musl-dev pkgconfig curl unzip
+    pkg_install gcc musl-dev pkgconfig curl
     if [ "$PCSC_SOURCE_BUILT" = 0 ] && [ ! -f /usr/include/PCSC/pcsclite.h ]; then pkg_install pcsc-lite-dev; fi
   fi
 }
@@ -841,6 +803,7 @@ remove_control() {
 # ------------------------------------------------------------------ subcommands
 cmd_install() {
   need_sudo
+  ensure_node   # fail now, not after the long engine image build
   info "VoWiFi gateway install — repo: $REPO_DIR (rootless, user $ME)"
   # The engine image compiles pcsc-lite + the Python SWu tunnel deps (and Asterisk, unless the fork's
   # CI published a prebuilt tarball for ASTERISK_REF) from source. On low-power ARM boards
@@ -858,8 +821,8 @@ cmd_install() {
   ensure_journal
   ensure_firewall
   ensure_engine_image
-  ensure_control_deps
   build_webui
+  ensure_control_deps
   ensure_rust
   build_control
   selinux_label_control
@@ -881,6 +844,7 @@ cmd_install() {
 # SELinux file context were set up by install (a rebuilt control/bin file inherits its bin_t label).
 cmd_reload() {
   installed || die "not installed yet — run: $0 install"
+  ensure_node
   RECREATE_ENGINES=0
   for a in $ARGS; do [ "$a" = "--engines" ] && RECREATE_ENGINES=1; done
   info "reload"
