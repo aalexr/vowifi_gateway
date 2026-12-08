@@ -57,7 +57,7 @@ same => n,Hangup()
 
 ; Pre-dial handler on each local client leg (Dial b()): offer the client our codec order.
 ; Without it chan_pjsip offers in the carrier channel's order (e.g. AMR before PCM);
-; codec_prefs_outgoing_offer does not change that. SIP clients: AMR-WB, then G.722, as
+; no endpoint option changes that. SIP clients: AMR-WB, then G.722, as
 ; endpoint-local in pjsip.conf. The browser softphone: Opus first, as its own endpoint.
 [local_offer]
 {% if webrtc_enable %}
@@ -96,7 +96,7 @@ exten => s,1,Set(MASTER_CHANNEL(CLIENT_SDP)=${CHANNEL(pjsip,remote_sdp_codecs)})
 ; answer goes in the 200 OK, after this. Where an early answer (183, preconditions) already
 ; fixed the codec, PJSIP_ANSWER_PREFER (fork) does nothing. CLIENT_CODEC: the client leg's
 ; codec, i.e. the first of the local endpoints' allow order in the client's answer
-; (codec_prefs_incoming_answer=prefer:configured).
+; (res_pjsip_sdp_rtp takes an answer's codecs in the allow order, see endpoint-local).
 same => n,Set(CODECS=${CHANNEL(pjsip,remote_sdp_codecs)})
 same => n,Gosub(client_codec,s,1)
 same => n,ExecIf($["${GOSUB_RETVAL}" != ""]?Set(MASTER_CHANNEL(PJSIP_ANSWER_PREFER(audio))=${GOSUB_RETVAL}))
