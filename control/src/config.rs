@@ -105,6 +105,11 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tls {
+    /// false = the WebUI listener speaks plain HTTP, for a TLS-terminating reverse proxy (Caddy,
+    /// nginx) in front. `VOWIFI_TLS=off|on` overrides it. The engines' SIP-TLS/WSS keep using
+    /// the cert below either way.
+    #[serde(deserialize_with = "de_true")]
+    pub serve_https: bool,
     #[serde(deserialize_with = "de_true")]
     pub self_signed: bool,
     #[serde(deserialize_with = "de_string")]
@@ -120,6 +125,7 @@ pub struct Tls {
 impl Default for Tls {
     fn default() -> Self {
         Tls {
+            serve_https: true,
             self_signed: true,
             domain: String::new(),
             cert_path: String::new(),
@@ -130,6 +136,21 @@ impl Default for Tls {
 }
 
 impl Tls {
+    /// Whether the WebUI/API listener terminates TLS itself: `VOWIFI_TLS` (off/0/false/no or
+    /// on/1/true/yes) wins over `tls.serve_https`.
+    pub fn webui_https(&self) -> bool {
+        match std::env::var("VOWIFI_TLS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "off" | "0" | "false" | "no" | "http" => false,
+            "on" | "1" | "true" | "yes" | "https" => true,
+            _ => self.serve_https,
+        }
+    }
+
     /// The configured cert/key pair, if both files exist.
     pub fn configured_pair(&self) -> Option<(PathBuf, PathBuf)> {
         if !self.cert_path.is_empty()
@@ -1948,7 +1969,11 @@ fn manager_url(settings: &Settings) -> String {
     }
     match std::env::var("VOWIFI_MANAGER_URL") {
         Ok(u) if !u.is_empty() => u,
-        _ => format!("https://host.containers.internal:{}", settings.http_port),
+        _ => format!(
+            "{}://host.containers.internal:{}",
+            if settings.tls.webui_https() { "https" } else { "http" },
+            settings.http_port
+        ),
     }
 }
 
