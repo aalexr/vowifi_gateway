@@ -183,7 +183,13 @@ async fn require_login(
         let c = cookie(req.headers(), auth::COOKIE_NAME);
         let ip = peer.ip();
         let allowed = if path == auth::ENGINE_PATH {
-            crate::hub::blocking(move || auth::allowed(auth::ENGINE_PATH, Some(ip), None)).await
+            // Engines POST directly; anything relayed by a reverse proxy (which, on this host,
+            // connects from 127.0.0.1) is an outside client and must not pass as the host.
+            !auth::is_proxied(req.headers())
+                && crate::hub::blocking(move || {
+                    auth::allowed(auth::ENGINE_PATH, Some(ip), None)
+                })
+                .await
         } else {
             auth::allowed(&path, Some(ip), c.as_deref())
         };
@@ -209,7 +215,7 @@ async fn ws_endpoint(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let c = cookie(&headers, auth::COOKIE_NAME);
-    let ok = auth::allowed("/ws", Some(peer.ip()), c.as_deref());
+    let ok = auth::allowed("/ws", Some(auth::client_ip(peer.ip(), &headers)), c.as_deref());
     upgrade.on_upgrade(move |socket| async move {
         if !ok {
             // Accept, then close with 4401: a rejected handshake reaches the browser only as an

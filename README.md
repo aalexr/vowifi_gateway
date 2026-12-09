@@ -93,7 +93,9 @@ Set via **env vars** (or a `.env` file next to `install.sh`) before running `ins
 | `VOWIFI_PORT` | `8443` | Host port the WebUI is served/published on |
 | `VOWIFI_DATA_DIR` | `<repo>/data` | Runtime data directory (config, logs, DB, certs) |
 | `VOWIFI_ADVERTISE_ADDR` | auto-detect | Host LAN IP advertised to local SIP/WebRTC clients for RTP, Contact and SDP. It overrides **Settings → SIP / WebRTC advertise address**. Auto-detection prefers a real LAN NIC and skips common VPN/container interfaces; pin it explicitly on multi-homed hosts. |
-| `VOWIFI_BIND` | `::` | Bind address for the control plane. `::` is one dual-stack socket (IPv6 + IPv4, even with `net.ipv6.bindv6only=1`); it falls back to `0.0.0.0` on hosts without IPv6. Set `0.0.0.0` for IPv4 only, or a specific address. |
+| `VOWIFI_BIND` | `::` (`127.0.0.1` with `VOWIFI_TLS=off`) | Bind address for the control plane. `::` is one dual-stack socket (IPv6 + IPv4, even with `net.ipv6.bindv6only=1`); it falls back to `0.0.0.0` on hosts without IPv6. Set `0.0.0.0` for IPv4 only, or a specific address. |
+| `VOWIFI_TLS` | `on` | `off` serves the WebUI as plain HTTP, for a TLS-terminating reverse proxy such as Caddy. See [Behind a reverse proxy](#behind-a-reverse-proxy-caddy). |
+| `VOWIFI_TRUSTED_PROXIES` | empty | IPs/CIDRs of a reverse proxy on **another** host whose `X-Forwarded-For` is believed. A proxy on loopback is always trusted. |
 | `PCSC_VERSION` | `2.3.3` | pcsc-lite version pinned between the host pcscd and the engine image. If your distro already ships a newer pcsc-lite, set it to that version (e.g. in `.env`) instead of having the installer replace the host's pcscd. Keep it set for later `reload`s, which rebuild the engine image with it. |
 | `VOWIFI_FW_INSTANCES` | `10` | How many SIM port blocks the firewalld `vowifi` service opens |
 | `VOWIFI_FW_ZONE` | auto | firewalld zone to add the rule to (default: the zone your LAN subnet/interface is in) |
@@ -243,11 +245,33 @@ VOWIFI_FW_WEBUI_SOURCE6=2001:db8:1234::/48 ./install.sh firewall   # or put it i
 
 > ⚠️ The [login](#login) is your Linux account's password, so exposing the WebUI exposes that password to guessing and, with a self-signed certificate, to interception. Use a real certificate (Settings → TLS) and a strong password. Prefer specific prefixes (your mobile carrier's or your office's) over `any`. Your router's IPv6 firewall usually blocks inbound connections too and needs its own exception for this host and port. Hosts that use temporary (privacy) addresses change them, so point clients at the stable address or a DNS name.
 
+### Behind a reverse proxy (Caddy)
+
+To have Caddy (or nginx, Traefik…) manage the certificate, install with `VOWIFI_TLS=off`. Put it in `.env` so later installs keep it. The control plane then serves plain HTTP, by default on `127.0.0.1:8443` only, and the proxy terminates HTTPS:
+
+```bash
+echo VOWIFI_TLS=off >> .env && ./install.sh install
+```
+
+```caddyfile
+gw.example.com {
+	reverse_proxy 127.0.0.1:8443
+}
+```
+
+Caddy's `reverse_proxy` passes WebSockets (`/ws`) and the `Host` header through unchanged, so nothing else is needed. Without the installer, set `tls.serve_https: false` in `data/config.yaml` or `VOWIFI_TLS=off` in the unit's environment.
+
+- **The session cookie stays `Secure`.** Browsers log in only over `https://` (the proxy) or `http://localhost`, never over plain `http://<lan-ip>`.
+- **Client addresses** for the login throttle, PAM and logs come from `X-Forwarded-For` when the proxy is on this host (loopback). For a proxy on another machine, bind to an address it can reach (`VOWIFI_BIND`), list it in `VOWIFI_TRUSTED_PROXIES`, and allow only that machine to reach the port. Otherwise logins (your Linux password) cross the network unencrypted.
+- **`/api/engine/event`** refuses every request that carries proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`). A proxy on this host connects from `127.0.0.1`, which would otherwise count as the host itself. Engines post directly and are not affected; the installer switches their manager URL to `http://`. Leave **Settings → Manager URL** blank (or direct), never the proxy's URL.
+- **The engines still use the TLS certificate** from Settings → TLS (self-signed by default) for SIP-TLS (`5061+10k`) and the browser softphone's WSS (`8089+10k`). The softphone connects straight to `wss://<page host>:8089`, not through the proxy. With Caddy's hostname that only works if the browser trusts the engine's certificate. Point **Settings → TLS → Cert/Key path** at a copy of the Caddy-issued certificate for that hostname, readable by your user, then restart the lines. Refresh the copy when Caddy renews the certificate. Use an RSA certificate (Caddy `key_type rsa2048`) if older SIP clients use TLS. Alternatively, open `https://gw.example.com:8089` once and accept the self-signed certificate.
+- The firewalld rule still opens `VOWIFI_PORT` to the LAN. It is harmless while the control plane is bound to loopback.
+
 ---
 
 ## WebUI
 
-Open `https://<host-ip>:<VOWIFI_PORT>` (default 8443).
+Open `https://<host-ip>:<VOWIFI_PORT>` (default 8443), or your proxy's URL with `VOWIFI_TLS=off`.
 
 ### Login
 

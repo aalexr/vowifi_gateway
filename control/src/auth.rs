@@ -13,6 +13,10 @@
 //!     /api/auth/* (login itself; routes there that need a session check it themselves) and
 //!     /api/engine/event, which engines call and which must come from one of the host's own
 //!     addresses (pasta delivers engine traffic from those).
+//!     A request carrying reverse-proxy headers (X-Forwarded-For, Forwarded, X-Real-IP, Via)
+//!     never counts as from the host: a proxy on this host (Caddy) connects from 127.0.0.1.
+//!   * Behind a reverse proxy, the throttle/PAM_RHOST/log address is taken from
+//!     X-Forwarded-For when the peer is loopback or in $VOWIFI_TRUSTED_PROXIES (client_ip).
 //!   * Cookie: HttpOnly, Secure, SameSite=Strict (also the CSRF defence), 30 days, value =
 //!     base64url(json{exp,user}) "." base64url(HMAC-SHA256) with a random key kept in
 //!     $VOWIFI_DATA/auth.json (0600). "Log out everywhere" rotates that key.
@@ -424,6 +428,91 @@ pub fn is_host_address(ip: Option<IpAddr>) -> bool {
     UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
+// ---------------------------------------------------------------------------- reverse proxy
+/// Headers a reverse proxy adds. A request carrying any of them came through a proxy, so its
+/// TCP peer (often 127.0.0.1) says nothing about the real client.
+const PROXY_HEADERS: [&str; 4] = ["x-forwarded-for", "forwarded", "x-real-ip", "via"];
+
+pub fn is_proxied(headers: &axum::http::HeaderMap) -> bool {
+    PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+/// Peers whose X-Forwarded-For is believed: loopback (a proxy on this host, e.g. Caddy) plus
+/// `VOWIFI_TRUSTED_PROXIES` (comma/space separated IPs or CIDRs).
+fn trusted_proxy(ip: IpAddr) -> bool {
+    static EXTRA: OnceLock<Vec<(IpAddr, u8)>> = OnceLock::new();
+    let ip = canonical_ip(ip);
+    if ip.is_loopback() {
+        return true;
+    }
+    EXTRA
+        .get_or_init(|| {
+            std::env::var("VOWIFI_TRUSTED_PROXIES")
+                .unwrap_or_default()
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| {
+                    let parsed = parse_cidr(s);
+                    if parsed.is_none() {
+                        tracing::warn!("VOWIFI_TRUSTED_PROXIES: ignoring {s:?}");
+                    }
+                    parsed
+                })
+                .collect()
+        })
+        .iter()
+        .any(|&(net, len)| in_cidr(ip, net, len))
+}
+
+fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
+    let (addr, len) = match s.split_once('/') {
+        Some((a, l)) => (a, Some(l.parse::<u8>().ok()?)),
+        None => (s, None),
+    };
+    let ip = canonical_ip(addr.trim_matches(|c| c == '[' || c == ']').parse().ok()?);
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let len = len.unwrap_or(max);
+    (len <= max).then_some((ip, len))
+}
+
+fn in_cidr(ip: IpAddr, net: IpAddr, len: u8) -> bool {
+    let (a, b, bits) = match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) as u128, u32::from(b) as u128, 32),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
+        _ => return false,
+    };
+    if len == 0 {
+        return true;
+    }
+    let shift = bits - u32::from(len);
+    (a >> shift) == (b >> shift)
+}
+
+/// The real client of a request: the TCP peer, unless that peer is a trusted proxy, in which
+/// case the right-most X-Forwarded-For entry that is not itself a trusted proxy (entries to
+/// its left are client-supplied and can be forged). Used for the login throttle, PAM_RHOST
+/// and logs — never for the engine-event check, which refuses proxied requests outright.
+pub fn client_ip(peer: IpAddr, headers: &axum::http::HeaderMap) -> IpAddr {
+    let peer = canonical_ip(peer);
+    if !trusted_proxy(peer) {
+        return peer;
+    }
+    let hops: Vec<IpAddr> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|h| h.trim().trim_matches(|c| c == '[' || c == ']').parse().ok())
+        .map(canonical_ip)
+        .collect();
+    for hop in hops.iter().rev() {
+        if !trusted_proxy(*hop) {
+            return *hop;
+        }
+    }
+    hops.first().copied().unwrap_or(peer)
+}
+
 // -------------------------------------------------------------------------------- throttle
 /// Failed-login back-off per source. IPv6 sources are grouped by /64 (one client usually owns
 /// a whole /64). 5 free failures, then the wait doubles from 2 s up to 15 min; a success
@@ -550,5 +639,34 @@ mod tests {
         assert!(is_host_address(Some("::ffff:127.0.0.1".parse().unwrap())));
         assert!(!is_host_address(Some("203.0.113.9".parse().unwrap())));
         assert!(!is_host_address(None));
+    }
+
+    #[test]
+    fn forwarded_client() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let mut h = HeaderMap::new();
+        // No proxy headers: the peer itself.
+        assert_eq!(client_ip(lo, &h), lo);
+        // Behind a local proxy: the right-most untrusted hop, not the forgeable left part.
+        h.insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 203.0.113.9"));
+        assert!(is_proxied(&h));
+        assert_eq!(client_ip(lo, &h), "203.0.113.9".parse::<IpAddr>().unwrap());
+        // An untrusted peer can't claim another address.
+        assert_eq!(client_ip(lan, &h), lan);
+        assert!(!is_proxied(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn cidr_match() {
+        let (n, l) = parse_cidr("10.0.0.0/8").unwrap();
+        assert!(in_cidr("10.1.2.3".parse().unwrap(), n, l));
+        assert!(!in_cidr("11.1.2.3".parse().unwrap(), n, l));
+        let (n, l) = parse_cidr("fd00::/8").unwrap();
+        assert!(in_cidr("fd12::1".parse().unwrap(), n, l));
+        assert!(!in_cidr("10.1.2.3".parse().unwrap(), n, l));
+        assert!(parse_cidr("10.0.0.0/33").is_none());
+        assert_eq!(parse_cidr("::1"), Some(("::1".parse().unwrap(), 128)));
     }
 }

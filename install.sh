@@ -40,7 +40,11 @@
 #   VOWIFI_PORT            WebUI port                                 (default 8443)
 #   VOWIFI_DATA_DIR        runtime data dir                           (default <repo>/data)
 #   VOWIFI_ADVERTISE_ADDR  host LAN IP for SIP/WebRTC media           (default: auto-detect)
-#   VOWIFI_BIND            control bind addr                          (default :: = IPv6 + IPv4)
+#   VOWIFI_BIND            control bind addr                          (default :: = IPv6 + IPv4;
+#                          127.0.0.1 when VOWIFI_TLS=off)
+#   VOWIFI_TLS             off = serve the WebUI as plain HTTP for a TLS-terminating reverse
+#                          proxy such as Caddy (default on; README "Behind a reverse proxy")
+#   VOWIFI_TRUSTED_PROXIES non-loopback proxy IPs/CIDRs whose X-Forwarded-For is believed
 #   VOWIFI_FW_INSTANCES    SIM port blocks opened in firewalld        (default 10)
 #   VOWIFI_FW_ZONE         firewalld zone to open them in             (default: the LAN's zone)
 #   VOWIFI_FW_SOURCE       source subnet allowed through firewalld    (default: the LAN subnet)
@@ -61,7 +65,17 @@ REPO_DIR="$SELF_DIR"
 
 VOWIFI_PORT="${VOWIFI_PORT:-8443}"
 VOWIFI_DATA_DIR="${VOWIFI_DATA_DIR:-$REPO_DIR/data}"
-VOWIFI_BIND="${VOWIFI_BIND:-::}"
+case "${VOWIFI_TLS:-on}" in
+  off|0|false|no|http) VOWIFI_TLS=off; WEBUI_SCHEME=http ;;
+  *) VOWIFI_TLS=on; WEBUI_SCHEME=https ;;
+esac
+# Plain HTTP is for a reverse proxy on this host: keep it off the network unless asked.
+if [ "$VOWIFI_TLS" = off ]; then
+  VOWIFI_BIND="${VOWIFI_BIND:-127.0.0.1}"
+else
+  VOWIFI_BIND="${VOWIFI_BIND:-::}"
+fi
+VOWIFI_TRUSTED_PROXIES="${VOWIFI_TRUSTED_PROXIES:-}"
 VOWIFI_ADVERTISE_ADDR="${VOWIFI_ADVERTISE_ADDR:-}"
 
 # Fully qualified: podman stores locally built images under localhost/.
@@ -421,7 +435,7 @@ migrate_legacy_rootful() {
 restore_migrated_engines() {
   [ -s "$MIGRATE_RESTART_FILE" ] || return 0
   case "$VOWIFI_BIND" in 0.0.0.0|::|'') host=127.0.0.1 ;; *:*) host="[$VOWIFI_BIND]" ;; *) host=$VOWIFI_BIND ;; esac
-  base="https://$host:$VOWIFI_PORT"
+  base="$WEBUI_SCHEME://$host:$VOWIFI_PORT"
   info "restarting the lines that were running before the migration…"
   tok() { VOWIFI_DATA="$(data_dir_abs)" "$CONTROL_BIN" session-token 2>/dev/null; }
   waited=0
@@ -814,7 +828,9 @@ Environment=VOWIFI_HTTP_PORT=$VOWIFI_PORT
 Environment=VOWIFI_BIND=$VOWIFI_BIND
 Environment=VOWIFI_ADVERTISE_ADDR=$LAN_IP
 Environment=VOWIFI_ENGINE_IMAGE=$ENGINE_IMAGE
-Environment=VOWIFI_MANAGER_URL=https://host.containers.internal:$VOWIFI_PORT
+Environment=VOWIFI_MANAGER_URL=$WEBUI_SCHEME://host.containers.internal:$VOWIFI_PORT
+Environment=VOWIFI_TLS=$VOWIFI_TLS
+Environment="VOWIFI_TRUSTED_PROXIES=$VOWIFI_TRUSTED_PROXIES"
 Environment=DOCKER_HOST=unix://%t/podman/podman.sock
 Environment=VOWIFI_PCSCD_DIR=/run/pcscd
 Environment=RUST_LOG=info
@@ -828,7 +844,11 @@ EOF
   systemctl --user daemon-reload
   systemctl --user enable vowifi-control >/dev/null 2>&1 || true
   systemctl --user restart vowifi-control
-  info "started control plane on https://${LAN_IP:-<host>}:${VOWIFI_PORT}"
+  if [ "$VOWIFI_TLS" = off ]; then
+    info "started control plane on plain HTTP, bind $VOWIFI_BIND port ${VOWIFI_PORT} — serve it through your HTTPS reverse proxy"
+  else
+    info "started control plane on https://${LAN_IP:-<host>}:${VOWIFI_PORT}"
+  fi
 }
 
 remove_control() {
@@ -870,11 +890,20 @@ cmd_install() {
   LAN_IP="${VOWIFI_ADVERTISE_ADDR:-$(detect_lan_ip)}"
   printf '\n'
   info "install complete"
-  printf '   %sWebUI:%s   https://%s:%s\n' "$B" "$N" "${LAN_IP:-<host-ip>}" "$VOWIFI_PORT"
+  if [ "$VOWIFI_TLS" = off ]; then
+    case "$VOWIFI_BIND" in 0.0.0.0|::) up="${LAN_IP:-<host-ip>}" ;; *:*) up="[$VOWIFI_BIND]" ;; *) up=$VOWIFI_BIND ;; esac
+    printf '   %sWebUI:%s   http://%s:%s (plain HTTP: point your reverse proxy here)\n' "$B" "$N" "$up" "$VOWIFI_PORT"
+  else
+    printf '   %sWebUI:%s   https://%s:%s\n' "$B" "$N" "${LAN_IP:-<host-ip>}" "$VOWIFI_PORT"
+  fi
   printf '   %sData:%s    %s\n' "$B" "$N" "$DATA_ABS"
   printf '   %sControl:%s systemd --user service vowifi-control; engines in your rootless Podman\n' "$B" "$N"
   printf '   %sManage:%s  %s status | logs | reload | disable-autostart | uninstall\n' "$B" "$N" "$0"
-  printf '   Accept the self-signed cert in your browser, then provision your SIM in the dashboard.\n'
+  if [ "$VOWIFI_TLS" = off ]; then
+    printf '   Open the WebUI through your HTTPS proxy, then provision your SIM in the dashboard.\n'
+  else
+    printf '   Accept the self-signed cert in your browser, then provision your SIM in the dashboard.\n'
+  fi
 }
 
 # Rebuild + restart from the checkout. No root: system packages, pcscd, polkit, firewall and the
@@ -1417,7 +1446,7 @@ SIM runs in your rootless Podman (pasta networking). pcsc-lite is version-locked
 between the host and the engine image.
 
 Env: VOWIFI_PORT(=$VOWIFI_PORT) VOWIFI_DATA_DIR(=$VOWIFI_DATA_DIR) VOWIFI_ADVERTISE_ADDR(auto)
-     VOWIFI_BIND(=$VOWIFI_BIND) VOWIFI_FW_INSTANCES(=10) VOWIFI_FW_ZONE(auto) VOWIFI_FW_SOURCE(auto) VOWIFI_FW_WEBUI_SOURCE6(none) VOWIFI_FW_ZONE6(auto) PCSC_VERSION(=$PCSC_VERSION)
+     VOWIFI_BIND(=$VOWIFI_BIND) VOWIFI_TLS(=$VOWIFI_TLS) VOWIFI_TRUSTED_PROXIES VOWIFI_FW_INSTANCES(=10) VOWIFI_FW_ZONE(auto) VOWIFI_FW_SOURCE(auto) VOWIFI_FW_WEBUI_SOURCE6(none) VOWIFI_FW_ZONE6(auto) PCSC_VERSION(=$PCSC_VERSION)
 EOF
 }
 

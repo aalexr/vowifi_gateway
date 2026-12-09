@@ -39,8 +39,14 @@ pub async fn status(headers: HeaderMap) -> Json<Value> {
 }
 
 /// Linux-account login (PAM): user name + password of the service's own user.
-pub async fn login(ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Body) -> ApiResult<Response> {
-    let ip = Some(peer.ip());
+pub async fn login(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    // Behind a reverse proxy every peer is the proxy: throttle/log the forwarded client.
+    let client = auth::client_ip(peer.ip(), &headers);
+    let ip = Some(client);
     let wait = auth::THROTTLE.retry_after(ip);
     if wait > 0 {
         return Err(ApiError::new(429, json!({"code": "throttled", "retry_after": wait,
@@ -57,19 +63,19 @@ pub async fn login(ConnectInfo(peer): ConnectInfo<SocketAddr>, body: Body) -> Ap
         .get("password")
         .and_then(Value::as_str)
         .map(String::from);
-    let rhost = auth::canonical_ip(peer.ip()).to_string();
+    let rhost = client.to_string();
     let ok = match password {
         Some(pw) => blocking(move || auth::check_login(&username, &pw, Some(&rhost))).await,
         None => false,
     };
     if !ok {
         auth::THROTTLE.fail(ip);
-        tracing::warn!("failed WebUI login from {}", peer.ip());
+        tracing::warn!("failed WebUI login from {client}");
         return Err(ApiError::new(401, "wrong user name or password"));
     }
     auth::THROTTLE.ok(ip);
     let user = auth::service_user();
-    tracing::info!("WebUI login as {user} from {}", peer.ip());
+    tracing::info!("WebUI login as {user} from {client}");
     let token = blocking({
         let u = user.clone();
         move || auth::new_session(&u)
@@ -98,6 +104,9 @@ pub async fn logout_all(
     blocking(auth::logout_everywhere).await?;
     // Live feeds were authorised under the old key: drop them; their reconnect must log in.
     hub.close_all_ws();
-    tracing::info!("WebUI: all sessions logged out by {}", peer.ip());
+    tracing::info!(
+        "WebUI: all sessions logged out by {}",
+        auth::client_ip(peer.ip(), &headers)
+    );
     Ok(logout().await)
 }
