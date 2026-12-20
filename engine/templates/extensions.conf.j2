@@ -99,7 +99,24 @@ exten => s,1,Set(MASTER_CHANNEL(CLIENT_SDP)=${CHANNEL(pjsip,remote_sdp_codecs)})
 ; (res_pjsip_sdp_rtp takes an answer's codecs in the allow order, see endpoint-local).
 same => n,Set(CODECS=${CHANNEL(pjsip,remote_sdp_codecs)})
 same => n,Gosub(client_codec,s,1)
+{% if 'vevs' in ims_codecs %}
+; EVS_FIXED: an early answer (183) already put the carrier leg on EVS. Read before
+; PJSIP_ANSWER_PREFER: our local SDP is empty until then if no answer was sent, and shows
+; the old order afterwards.
+same => n,Set(EVS_FIXED=${REGEX("^EVS/" ${MASTER_CHANNEL(CHANNEL(pjsip,local_sdp_codecs))})})
+{% endif %}
 same => n,ExecIf($["${GOSUB_RETVAL}" != ""]?Set(MASTER_CHANNEL(PJSIP_ANSWER_PREFER(audio))=${GOSUB_RETVAL}))
+{% endif %}
+{% if 'vevs' in ims_codecs %}
+; EVS: while the caller is silent the carrier sends one comfort-noise frame per 160 ms (DTX).
+; DTXFILL (fork) fills the pauses, or the client gets 20 ms of noise 6 times a second, heard
+; as ticking on a FRITZ!Box. Not on a pass-through call: there the client sees the DTX itself.
+{% if passthru_codecs %}
+same => n,ExecIf($["${GOSUB_RETVAL}" = "" | "${EVS_FIXED}" = "1"]?Set(DTX_EVS=${REGEX("(^|,)EVS/" ${MASTER_CHANNEL(CARRIER_SDP)})}))
+{% else %}
+same => n,Set(DTX_EVS=${REGEX("(^|,)EVS/" ${MASTER_CHANNEL(CARRIER_SDP)})})
+{% endif %}
+same => n,ExecIf($["${DTX_EVS}" = "1"]?Set(MASTER_CHANNEL(DTXFILL())=on))
 {% endif %}
 same => n,Return()
 
@@ -134,6 +151,10 @@ same => n(amr),Return(amr)
 exten => s,1,Set(MASTER_CHANNEL(CARRIER_SDP)=${CHANNEL(pjsip,remote_sdp_codecs)})
 same => n,Set(MASTER_CHANNEL(CARRIER_BW)=${CHANNEL(pjsip,remote_sdp_bw)})
 same => n,Set(MASTER_CHANNEL(OUR_SDP)=${CHANNEL(pjsip,local_sdp_codecs)})
+{% if 'vevs' in ims_codecs %}
+; see [codec_mt_answered]
+same => n,ExecIf($[${REGEX("^EVS/" ${CHANNEL(pjsip,remote_sdp_codecs)})}]?Set(DTXFILL()=on))
+{% endif %}
 same => n,Return()
 
 ; ===== Incoming SMS from the IMS/VoWiFi side =====
