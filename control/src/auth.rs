@@ -13,9 +13,17 @@
 //!     /api/auth/* (login itself; routes there that need a session check it themselves) and
 //!     /api/engine/event, which engines call and which must come from one of the host's own
 //!     addresses (pasta delivers engine traffic from those).
+//!     A request carrying reverse-proxy headers (X-Forwarded-For, Forwarded, X-Real-IP, Via)
+//!     never counts as from the host: a proxy on this host (Caddy) connects from 127.0.0.1.
+//!   * Behind a reverse proxy, the throttle/PAM_RHOST/log address is taken from
+//!     X-Forwarded-For when the peer is loopback or in $VOWIFI_TRUSTED_PROXIES (client_ip).
 //!   * Cookie: HttpOnly, Secure, SameSite=Strict (also the CSRF defence), 30 days, value =
 //!     base64url(json{exp,user}) "." base64url(HMAC-SHA256) with a random key kept in
 //!     $VOWIFI_DATA/auth.json (0600). "Log out everywhere" rotates that key.
+//!   * Widget token: an optional bearer token (`vowifi-control widget-token`) accepted for
+//!     GET /api/widget ONLY, for dashboards that can't log in. Only its SHA-256 is stored (also
+//!     in auth.json); none created = session only. Independent of the session key:
+//!     "Log out everywhere" keeps it, `widget-token --revoke` removes it.
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
@@ -28,7 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::config;
 
@@ -64,20 +72,34 @@ pub fn service_user() -> String {
 struct KeyCache {
     mtime: Option<i128>,
     secret: Option<Vec<u8>>,
+    widget_hash: Option<Vec<u8>>,
 }
 
 static KEY: Mutex<KeyCache> = Mutex::new(KeyCache {
     mtime: None,
     secret: None,
+    widget_hash: None,
 });
 
+/// New session key; the widget token (if any and readable) is kept.
 fn rotate_locked(cache: &mut KeyCache) -> anyhow::Result<()> {
+    let mut secret = [0u8; 32];
+    rand::fill(&mut secret);
+    let mut doc = json!({"secret": hex::encode(secret), "rotated": now() as i64});
+    let old = fs::read_to_string(auth_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Some(h) = old.as_ref().and_then(|v| v.get(WIDGET_HASH)) {
+        doc[WIDGET_HASH] = h.clone();
+    }
+    write_locked(cache, &doc)
+}
+
+/// Replace auth.json atomically (0600) and drop the cache.
+fn write_locked(cache: &mut KeyCache, doc: &Value) -> anyhow::Result<()> {
     let path = auth_path();
     fs::create_dir_all(config::data_dir())?;
     let tmp = path.with_extension("json.tmp");
-    let mut secret = [0u8; 32];
-    rand::fill(&mut secret);
-    let body = json!({"secret": hex::encode(secret), "rotated": now() as i64}).to_string();
     {
         use std::io::Write;
         let mut f = fs::OpenOptions::new()
@@ -86,22 +108,30 @@ fn rotate_locked(cache: &mut KeyCache) -> anyhow::Result<()> {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
-        f.write_all(body.as_bytes())?;
+        f.write_all(doc.to_string().as_bytes())?;
     }
     fs::rename(&tmp, &path)?;
     cache.mtime = None;
     cache.secret = None;
+    cache.widget_hash = None;
     Ok(())
 }
 
 /// The current signing key, or None (fail closed) if auth.json is unreadable.
 fn session_key() -> Option<Vec<u8>> {
     let mut cache = KEY.lock().unwrap_or_else(|e| e.into_inner());
+    refresh_locked(&mut cache)?;
+    cache.secret.clone()
+}
+
+/// Bring the cache in step with auth.json (created if missing; re-read when its mtime moved, so
+/// the CLI's changes reach a running manager).
+fn refresh_locked(cache: &mut KeyCache) -> Option<()> {
     let path = auth_path();
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Err(e) = rotate_locked(&mut cache) {
+            if let Err(e) = rotate_locked(cache) {
                 tracing::error!("cannot create {}: {e:#}", path.display());
                 return None;
             }
@@ -114,15 +144,17 @@ fn session_key() -> Option<Vec<u8>> {
     };
     let mtime = meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128;
     if cache.mtime != Some(mtime) {
-        let secret = fs::read_to_string(&path)
+        let doc = fs::read_to_string(&path)
             .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| {
-                v.get("secret")
-                    .and_then(Value::as_str)
-                    .and_then(|s| hex::decode(s).ok())
-            })
-            .filter(|s| !s.is_empty());
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let hex_field = |k: &str| {
+            doc.as_ref()
+                .and_then(|v| v.get(k))
+                .and_then(Value::as_str)
+                .and_then(|s| hex::decode(s).ok())
+                .filter(|s| !s.is_empty())
+        };
+        let secret = hex_field("secret");
         if secret.is_none() {
             tracing::error!(
                 "cannot read {}; no WebUI session is valid until \
@@ -132,8 +164,9 @@ fn session_key() -> Option<Vec<u8>> {
         }
         cache.mtime = Some(mtime);
         cache.secret = secret;
+        cache.widget_hash = hex_field(WIDGET_HASH);
     }
-    cache.secret.clone()
+    Some(())
 }
 
 pub fn logout_everywhere() -> anyhow::Result<()> {
@@ -141,6 +174,75 @@ pub fn logout_everywhere() -> anyhow::Result<()> {
     rotate_locked(&mut cache)?;
     tracing::info!("WebUI session key rotated: every session logged out");
     Ok(())
+}
+
+// --------------------------------------------------------------------------- widget token
+/// auth.json key: hex SHA-256 of the widget token.
+const WIDGET_HASH: &str = "widget_token_sha256";
+
+/// Store (or with None remove) the widget token's hash, keeping everything else in auth.json.
+fn set_widget_hash(hash: Option<String>) -> anyhow::Result<()> {
+    let mut cache = KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if refresh_locked(&mut cache).is_none() || cache.secret.is_none() {
+        anyhow::bail!("{} is unreadable", auth_path().display());
+    }
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(auth_path())?)?;
+    let map = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("{} is not an object", auth_path().display()))?;
+    match hash {
+        Some(h) => {
+            map.insert(WIDGET_HASH.into(), h.into());
+        }
+        None => {
+            map.remove(WIDGET_HASH);
+        }
+    }
+    write_locked(&mut cache, &doc)
+}
+
+/// Create the widget token, replacing any earlier one. Returned once, never stored in clear.
+pub fn new_widget_token() -> anyhow::Result<String> {
+    let mut raw = [0u8; 32];
+    rand::fill(&mut raw);
+    let token = b64(&raw);
+    set_widget_hash(Some(hex::encode(Sha256::digest(token.as_bytes()))))?;
+    Ok(token)
+}
+
+pub fn revoke_widget_token() -> anyhow::Result<()> {
+    set_widget_hash(None)
+}
+
+/// The token of an `Authorization: Bearer` header value.
+fn bearer(header: &str) -> Option<&str> {
+    let (scheme, token) = header.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+fn token_matches(token: &str, hash: &[u8]) -> bool {
+    // Comparing digests: timing reveals nothing usable about a random 256-bit token.
+    Sha256::digest(token.as_bytes()).as_slice() == hash
+}
+
+/// True if `authorization` (the header value) carries the current widget token and `path` is the
+/// one route it is good for.
+pub fn widget_allowed(path: &str, authorization: Option<&str>) -> bool {
+    if path != WIDGET_PATH {
+        return false;
+    }
+    let Some(token) = authorization.and_then(bearer) else {
+        return false;
+    };
+    let hash = {
+        let mut cache = KEY.lock().unwrap_or_else(|e| e.into_inner());
+        if refresh_locked(&mut cache).is_none() {
+            return false;
+        }
+        cache.widget_hash.clone()
+    };
+    hash.is_some_and(|h| token_matches(token, &h))
 }
 
 // ------------------------------------------------------------------------------- sessions
@@ -424,6 +526,91 @@ pub fn is_host_address(ip: Option<IpAddr>) -> bool {
     UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
+// ---------------------------------------------------------------------------- reverse proxy
+/// Headers a reverse proxy adds. A request carrying any of them came through a proxy, so its
+/// TCP peer (often 127.0.0.1) says nothing about the real client.
+const PROXY_HEADERS: [&str; 4] = ["x-forwarded-for", "forwarded", "x-real-ip", "via"];
+
+pub fn is_proxied(headers: &axum::http::HeaderMap) -> bool {
+    PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+/// Peers whose X-Forwarded-For is believed: loopback (a proxy on this host, e.g. Caddy) plus
+/// `VOWIFI_TRUSTED_PROXIES` (comma/space separated IPs or CIDRs).
+fn trusted_proxy(ip: IpAddr) -> bool {
+    static EXTRA: OnceLock<Vec<(IpAddr, u8)>> = OnceLock::new();
+    let ip = canonical_ip(ip);
+    if ip.is_loopback() {
+        return true;
+    }
+    EXTRA
+        .get_or_init(|| {
+            std::env::var("VOWIFI_TRUSTED_PROXIES")
+                .unwrap_or_default()
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| {
+                    let parsed = parse_cidr(s);
+                    if parsed.is_none() {
+                        tracing::warn!("VOWIFI_TRUSTED_PROXIES: ignoring {s:?}");
+                    }
+                    parsed
+                })
+                .collect()
+        })
+        .iter()
+        .any(|&(net, len)| in_cidr(ip, net, len))
+}
+
+fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
+    let (addr, len) = match s.split_once('/') {
+        Some((a, l)) => (a, Some(l.parse::<u8>().ok()?)),
+        None => (s, None),
+    };
+    let ip = canonical_ip(addr.trim_matches(|c| c == '[' || c == ']').parse().ok()?);
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let len = len.unwrap_or(max);
+    (len <= max).then_some((ip, len))
+}
+
+fn in_cidr(ip: IpAddr, net: IpAddr, len: u8) -> bool {
+    let (a, b, bits) = match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) as u128, u32::from(b) as u128, 32),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
+        _ => return false,
+    };
+    if len == 0 {
+        return true;
+    }
+    let shift = bits - u32::from(len);
+    (a >> shift) == (b >> shift)
+}
+
+/// The real client of a request: the TCP peer, unless that peer is a trusted proxy, in which
+/// case the right-most X-Forwarded-For entry that is not itself a trusted proxy (entries to
+/// its left are client-supplied and can be forged). Used for the login throttle, PAM_RHOST
+/// and logs — never for the engine-event check, which refuses proxied requests outright.
+pub fn client_ip(peer: IpAddr, headers: &axum::http::HeaderMap) -> IpAddr {
+    let peer = canonical_ip(peer);
+    if !trusted_proxy(peer) {
+        return peer;
+    }
+    let hops: Vec<IpAddr> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|h| h.trim().trim_matches(|c| c == '[' || c == ']').parse().ok())
+        .map(canonical_ip)
+        .collect();
+    for hop in hops.iter().rev() {
+        if !trusted_proxy(*hop) {
+            return *hop;
+        }
+    }
+    hops.first().copied().unwrap_or(peer)
+}
+
 // -------------------------------------------------------------------------------- throttle
 /// Failed-login back-off per source. IPv6 sources are grouped by /64 (one client usually owns
 /// a whole /64). 5 free failures, then the wait doubles from 2 s up to 15 min; a success
@@ -499,6 +686,8 @@ pub static THROTTLE: Throttle = Throttle::new();
 
 // -------------------------------------------------------------------------- request policy
 pub const ENGINE_PATH: &str = "/api/engine/event";
+/// Behind the login like any other route, but the widget token opens it too (widget_allowed).
+pub const WIDGET_PATH: &str = "/api/widget";
 
 pub fn needs_auth(path: &str) -> bool {
     if path.starts_with("/api/auth/") || path == ENGINE_PATH {
@@ -530,10 +719,28 @@ mod tests {
         assert!(needs_auth("/api/instances"));
         assert!(needs_auth("/ws"));
         assert!(needs_auth("/api"));
+        assert!(needs_auth(WIDGET_PATH));
         assert!(!needs_auth("/api/auth/login"));
         assert!(!needs_auth("/api/engine/event"));
         assert!(!needs_auth("/assets/index.js"));
         assert!(!needs_auth("/"));
+    }
+
+    #[test]
+    fn widget_token_checks() {
+        assert_eq!(bearer("Bearer abc"), Some("abc"));
+        assert_eq!(bearer("bearer  abc "), Some("abc"));
+        assert_eq!(bearer("Basic abc"), None);
+        assert_eq!(bearer("Bearer "), None);
+        assert_eq!(bearer("abc"), None);
+        let h = Sha256::digest(b"abc");
+        assert!(token_matches("abc", &h));
+        assert!(!token_matches("abd", &h));
+        assert!(!token_matches("abc", &[]));
+        // Never good for any other route, whatever the token.
+        assert!(!widget_allowed("/api/instances", Some("Bearer abc")));
+        assert!(!widget_allowed("/api/widget/", Some("Bearer abc")));
+        assert!(!widget_allowed(WIDGET_PATH, None));
     }
 
     #[test]
@@ -550,5 +757,34 @@ mod tests {
         assert!(is_host_address(Some("::ffff:127.0.0.1".parse().unwrap())));
         assert!(!is_host_address(Some("203.0.113.9".parse().unwrap())));
         assert!(!is_host_address(None));
+    }
+
+    #[test]
+    fn forwarded_client() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let mut h = HeaderMap::new();
+        // No proxy headers: the peer itself.
+        assert_eq!(client_ip(lo, &h), lo);
+        // Behind a local proxy: the right-most untrusted hop, not the forgeable left part.
+        h.insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 203.0.113.9"));
+        assert!(is_proxied(&h));
+        assert_eq!(client_ip(lo, &h), "203.0.113.9".parse::<IpAddr>().unwrap());
+        // An untrusted peer can't claim another address.
+        assert_eq!(client_ip(lan, &h), lan);
+        assert!(!is_proxied(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn cidr_match() {
+        let (n, l) = parse_cidr("10.0.0.0/8").unwrap();
+        assert!(in_cidr("10.1.2.3".parse().unwrap(), n, l));
+        assert!(!in_cidr("11.1.2.3".parse().unwrap(), n, l));
+        let (n, l) = parse_cidr("fd00::/8").unwrap();
+        assert!(in_cidr("fd12::1".parse().unwrap(), n, l));
+        assert!(!in_cidr("10.1.2.3".parse().unwrap(), n, l));
+        assert!(parse_cidr("10.0.0.0/33").is_none());
+        assert_eq!(parse_cidr("::1"), Some(("::1".parse().unwrap(), 128)));
     }
 }

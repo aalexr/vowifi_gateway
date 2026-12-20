@@ -1,4 +1,5 @@
-//! server.rs - HTTPS listener: TLS material and the dual-stack socket.
+//! server.rs - WebUI listener: TLS material and the dual-stack socket (HTTPS, or plain HTTP
+//! behind a reverse proxy when settings.tls.webui_https() is false; main.rs decides).
 //!
 //! The configured cert/key (settings.tls) is used when both files exist; otherwise a
 //! self-signed RSA-2048 pair is generated once under $VOWIFI_DATA/certs (CN vowifi-gateway,

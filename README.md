@@ -93,7 +93,9 @@ Set via **env vars** (or a `.env` file next to `install.sh`) before running `ins
 | `VOWIFI_PORT` | `8443` | Host port the WebUI is served/published on |
 | `VOWIFI_DATA_DIR` | `<repo>/data` | Runtime data directory (config, logs, DB, certs) |
 | `VOWIFI_ADVERTISE_ADDR` | auto-detect | Host LAN IP advertised to local SIP/WebRTC clients for RTP, Contact and SDP. It overrides **Settings → SIP / WebRTC advertise address**. Auto-detection prefers a real LAN NIC and skips common VPN/container interfaces; pin it explicitly on multi-homed hosts. |
-| `VOWIFI_BIND` | `::` | Bind address for the control plane. `::` is one dual-stack socket (IPv6 + IPv4, even with `net.ipv6.bindv6only=1`); it falls back to `0.0.0.0` on hosts without IPv6. Set `0.0.0.0` for IPv4 only, or a specific address. |
+| `VOWIFI_BIND` | `::` (`127.0.0.1` with `VOWIFI_TLS=off`) | Bind address for the control plane. `::` is one dual-stack socket (IPv6 + IPv4, even with `net.ipv6.bindv6only=1`); it falls back to `0.0.0.0` on hosts without IPv6. Set `0.0.0.0` for IPv4 only, or a specific address. |
+| `VOWIFI_TLS` | `on` | `off` serves the WebUI as plain HTTP, for a TLS-terminating reverse proxy such as Caddy. See [Behind a reverse proxy](#behind-a-reverse-proxy-caddy). |
+| `VOWIFI_TRUSTED_PROXIES` | empty | IPs/CIDRs of a reverse proxy on **another** host whose `X-Forwarded-For` is believed. A proxy on loopback is always trusted. |
 | `PCSC_VERSION` | `2.3.3` | pcsc-lite version pinned between the host pcscd and the engine image. If your distro already ships a newer pcsc-lite, set it to that version (e.g. in `.env`) instead of having the installer replace the host's pcscd. Keep it set for later `reload`s, which rebuild the engine image with it. |
 | `VOWIFI_FW_INSTANCES` | `10` | How many SIM port blocks the firewalld `vowifi` service opens |
 | `VOWIFI_FW_ZONE` | auto | firewalld zone to add the rule to (default: the zone your LAN subnet/interface is in) |
@@ -243,22 +245,91 @@ VOWIFI_FW_WEBUI_SOURCE6=2001:db8:1234::/48 ./install.sh firewall   # or put it i
 
 > ⚠️ The [login](#login) is your Linux account's password, so exposing the WebUI exposes that password to guessing and, with a self-signed certificate, to interception. Use a real certificate (Settings → TLS) and a strong password. Prefer specific prefixes (your mobile carrier's or your office's) over `any`. Your router's IPv6 firewall usually blocks inbound connections too and needs its own exception for this host and port. Hosts that use temporary (privacy) addresses change them, so point clients at the stable address or a DNS name.
 
+### Behind a reverse proxy (Caddy)
+
+To have Caddy (or nginx, Traefik…) manage the certificate, install with `VOWIFI_TLS=off`. Put it in `.env` so later installs keep it. The control plane then serves plain HTTP, by default on `127.0.0.1:8443` only, and the proxy terminates HTTPS:
+
+```bash
+echo VOWIFI_TLS=off >> .env && ./install.sh install
+```
+
+```caddyfile
+gw.example.com {
+	reverse_proxy 127.0.0.1:8443
+}
+```
+
+Caddy's `reverse_proxy` passes WebSockets (`/ws`) and the `Host` header through unchanged, so nothing else is needed. Without the installer, set `tls.serve_https: false` in `data/config.yaml` or `VOWIFI_TLS=off` in the unit's environment.
+
+- **The session cookie stays `Secure`.** Browsers log in only over `https://` (the proxy) or `http://localhost`, never over plain `http://<lan-ip>`.
+- **Client addresses** for the login throttle, PAM and logs come from `X-Forwarded-For` when the proxy is on this host (loopback). For a proxy on another machine, bind to an address it can reach (`VOWIFI_BIND`), list it in `VOWIFI_TRUSTED_PROXIES`, and allow only that machine to reach the port. Otherwise logins (your Linux password) cross the network unencrypted.
+- **`/api/engine/event`** refuses every request that carries proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Via`). A proxy on this host connects from `127.0.0.1`, which would otherwise count as the host itself. Engines post directly and are not affected; the installer switches their manager URL to `http://`. Leave **Settings → Manager URL** blank (or direct), never the proxy's URL.
+- **The engines still use the TLS certificate** from Settings → TLS (self-signed by default) for SIP-TLS (`5061+10k`) and the browser softphone's WSS (`8089+10k`). The softphone connects straight to `wss://<page host>:8089`, not through the proxy. With Caddy's hostname that only works if the browser trusts the engine's certificate. Point **Settings → TLS → Cert/Key path** at a copy of the Caddy-issued certificate for that hostname, readable by your user, then restart the lines. Refresh the copy when Caddy renews the certificate. Use an RSA certificate (Caddy `key_type rsa2048`) if older SIP clients use TLS. Alternatively, open `https://gw.example.com:8089` once and accept the self-signed certificate.
+- The firewalld rule still opens `VOWIFI_PORT` to the LAN. It is harmless while the control plane is bound to loopback.
+
 ---
 
 ## WebUI
 
-Open `https://<host-ip>:<VOWIFI_PORT>` (default 8443).
+Open `https://<host-ip>:<VOWIFI_PORT>` (default 8443), or your proxy's URL with `VOWIFI_TLS=off`.
 
 ### Login
 
 You log in with the **Linux account the gateway runs as**: the user that ran `./install.sh install` and owns the `vowifi-control` user service, and that user's normal Linux password. Change it with `passwd`; there is no separate WebUI password.
-- The login is required from every client, including localhost and the LAN.
+- The login is required from every client, including localhost and the LAN. The one route with a second way in is the read-only [dashboard widget](#dashboard-widget-homepage).
 - **Only the service's own user can log in.** The check goes through PAM. An unprivileged process can only verify its own account's password: `pam_unix` hands the check to the setuid `unix_chkpwd` helper, which refuses other users. Empty passwords are always refused, even if PAM is configured `nullok`. Locked or expired accounts fail too.
 - **PAM stack:** `/etc/pam.d/vowifi` if you create one, otherwise `system-auth` (Fedora/RHEL), otherwise `login`. `VOWIFI_PAM_SERVICE` picks another one. A stack that asks for a second secret (OTP, U2F) is refused, because the form has one password field.
 - **The WebUI password is your Linux password.** Anyone who learns it can also log in to the host (SSH, Cockpit, console) and use `sudo`. Serve the WebUI with a real certificate (Settings → TLS), and on a distro with `pam_faillock`, failed WebUI logins can count toward locking your account.
 - **Sessions:** an HttpOnly, `SameSite=Strict` cookie valid for 30 days. **Log out** is in the sidebar and in Settings. Changing the Linux password does not end existing sessions, so use **Settings → Log out everywhere** or `./install.sh logout-all` after changing it. The session key lives in `$VOWIFI_DATA_DIR/auth.json` (mode 0600).
 - **Throttle:** failed logins are throttled per client (per `/64` for IPv6). After 5 failures the wait doubles from 2 s up to 15 min, on top of PAM's own ~2 s delay per failure.
 - **Engine events:** engines post SMS/call events to `/api/engine/event`, which is not behind the login. Under pasta those requests come from one of the host's own addresses, and the manager accepts the endpoint only from those.
+
+### Dashboard widget (Homepage)
+
+`GET /api/widget` returns a small read-only summary for dashboards such as [Homepage](https://gethomepage.dev): lines online, SMS received and calls missed since midnight (the gateway's time zone), and each line's name and state. It contains no phone numbers, message text or SIM identifiers.
+
+Dashboards can't log in, so the route also accepts a **widget token**, which works nowhere else. Create one (running it again replaces the old token):
+
+```bash
+VOWIFI_DATA=./data control/bin/vowifi-control widget-token
+```
+
+Use your `VOWIFI_DATA_DIR` if you changed it. The token is printed once; only its SHA-256 is stored, in `auth.json`. **Log out everywhere** does not affect it; `widget-token --revoke` removes it. Neither needs a restart.
+
+Pass the token to Homepage as the environment variable `HOMEPAGE_VAR_VOWIFI_TOKEN` and add to `services.yaml`:
+
+```yaml
+- Telephony:
+    - VoWiFi Gateway:
+        href: https://gw.example.com
+        widget:
+          type: customapi
+          url: https://gw.example.com/api/widget
+          refreshInterval: 30000
+          headers:
+            Authorization: "Bearer {{HOMEPAGE_VAR_VOWIFI_TOKEN}}"
+          mappings:
+            - field: summary # "2/2 online"
+              label: Lines
+            - field: sms_today
+              label: SMS today
+              format: number
+            - field: missed_today
+              label: Missed today
+              format: number
+```
+
+For one row per line, use this instead of `mappings` above:
+
+```yaml
+          display: dynamic-list
+          mappings:
+            items: lines
+            name: name
+            label: label # "Working", "No SIM card", …
+```
+
+Homepage fetches the URL from its own server, so that host (or container) must be able to reach it. With `VOWIFI_TLS=off` the gateway listens on loopback only: use the proxy's URL.
 
 Tabs (see [Screenshots](#screenshots) above):
 - **/** (Dashboard) — reader/card status, provision a SIM, engine state per instance

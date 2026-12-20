@@ -1,6 +1,7 @@
 //! vowifi-control - VoWiFi gateway control plane (manager + WebUI server).
 //!
-//! Serves the management REST API, the /ws live feed and the built WebUI over HTTPS, runs the
+//! Serves the management REST API, the /ws live feed and the built WebUI over HTTPS (or plain
+//! HTTP behind a TLS-terminating reverse proxy: VOWIFI_TLS=off), runs the
 //! card monitor and status poller, and drives one engine container per SIM through the user's
 //! rootless Podman (engine.rs) and each engine's Asterisk AMI (ami.rs).
 //!
@@ -10,6 +11,9 @@
 //!   vowifi-control session-token
 //!                               print a 2-minute WebUI session cookie value for local scripts
 //!                               (install.sh); needs read access to $VOWIFI_DATA/auth.json
+//!   vowifi-control widget-token [--revoke]
+//!                               create (or replace) and print the read-only token for
+//!                               GET /api/widget; --revoke removes it
 //!   vowifi-control sip-accounts [--show-secrets]
 //!                               list every line's external SIP accounts (the default
 //!                               phone-number account is marked; passwords only on request)
@@ -19,6 +23,9 @@
 //!   VOWIFI_HTTP_PORT   listen port (default settings.http_port, 8443)
 //!   VOWIFI_BIND        bind address (default settings.bind, "::" = IPv6 + IPv4)
 //!   VOWIFI_WEBUI       built WebUI dir (default ../webui/dist)
+//!   VOWIFI_TLS         off = plain HTTP for a reverse proxy (default settings.tls.serve_https)
+//!   VOWIFI_TRUSTED_PROXIES  extra proxy IPs/CIDRs whose X-Forwarded-For is believed (loopback
+//!                      always is)
 //!   VOWIFI_ADVERTISE_ADDR, VOWIFI_MANAGER_URL, VOWIFI_ENGINE_IMAGE, VOWIFI_ENGINE_NETWORK,
 //!   VOWIFI_PCSCD_DIR, VOWIFI_IKE_LOCAL_PORT_BASE, VOWIFI_DEV_MOUNTS, VOWIFI_PAM_SERVICE,
 //!   DOCKER_HOST, RUST_LOG (default "info")
@@ -92,16 +99,29 @@ fn main() -> anyhow::Result<()> {
             println!("{}", auth::new_session_ttl(&auth::service_user(), 120)?);
             return Ok(());
         }
+        Some("widget-token") => {
+            match args.get(1).map(String::as_str) {
+                None => println!("{}", auth::new_widget_token()?),
+                Some("--revoke") => {
+                    auth::revoke_widget_token()?;
+                    println!("the widget token was revoked");
+                }
+                Some(other) => {
+                    anyhow::bail!("unknown option {other:?} (usage: widget-token [--revoke])")
+                }
+            }
+            return Ok(());
+        }
         Some("sip-accounts") => {
             print_sip_accounts(args.iter().any(|a| a == "--show-secrets"));
             return Ok(());
         }
         Some("-h" | "--help" | "help") => {
-            println!("usage: vowifi-control [serve | logout-all | session-token | sip-accounts]");
+            println!("usage: vowifi-control [serve | logout-all | session-token | widget-token | sip-accounts]");
             return Ok(());
         }
         Some(other) => anyhow::bail!(
-            "unknown command {other:?} (usage: vowifi-control [serve | logout-all | session-token | sip-accounts])"
+            "unknown command {other:?} (usage: vowifi-control [serve | logout-all | session-token | widget-token | sip-accounts])"
         ),
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -160,10 +180,19 @@ async fn serve() -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => tracing::warn!("default SIP accounts: {e:#}"),
     }
+    // The engines' SIP-TLS/WSS mount this pair, so it is created even when the WebUI itself
+    // is served as plain HTTP behind a reverse proxy.
     let (cert, key) = server::tls_pair(&settings)?;
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
-        .await
-        .with_context(|| format!("load TLS {} / {}", cert.display(), key.display()))?;
+    let https = settings.tls.webui_https();
+    let tls = if https {
+        Some(
+            axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .with_context(|| format!("load TLS {} / {}", cert.display(), key.display()))?,
+        )
+    } else {
+        None
+    };
     let listener = server::listen_socket(&bind, port)?;
     let local = listener.local_addr()?;
     let dual = local.ip().is_ipv6() && local.ip().is_unspecified();
@@ -173,9 +202,23 @@ async fn serve() -> anyhow::Result<()> {
         local.ip().to_string()
     };
     tracing::info!(
-        "serving https://{host}:{port}{}",
+        "serving {}://{host}:{port}{}",
+        if https { "https" } else { "http" },
         if dual { " (IPv6 + IPv4)" } else { "" }
     );
+    if !https {
+        tracing::info!(
+            "TLS is off (VOWIFI_TLS / tls.serve_https): put a TLS-terminating reverse proxy in \
+             front; the session cookie is Secure, so browsers only log in over https:// (or \
+             http://localhost)"
+        );
+        if !local.ip().is_loopback() {
+            tracing::warn!(
+                "plain HTTP on a non-loopback address: logins (your Linux password) cross the \
+                 network unencrypted unless only the proxy can reach {host}:{port}"
+            );
+        }
+    }
 
     let hub = hub::Hub::new();
     let poller = tokio::spawn(hub.clone().status_poller());
@@ -194,10 +237,16 @@ async fn serve() -> anyhow::Result<()> {
         tracing::info!("shutting down");
         shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
     });
-    axum_server::from_tcp_rustls(listener, tls)?
-        .handle(handle)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await?;
+    let make = app.into_make_service_with_connect_info::<SocketAddr>();
+    match tls {
+        Some(tls) => {
+            axum_server::from_tcp_rustls(listener, tls)?
+                .handle(handle)
+                .serve(make)
+                .await?
+        }
+        None => axum_server::from_tcp(listener)?.handle(handle).serve(make).await?,
+    }
     poller.abort();
     monitor.abort();
     hub.close_all_ami().await;

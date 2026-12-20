@@ -23,7 +23,7 @@ containerized control plane (both were removed; `install.sh install` migrates su
 ## Layout
 
 - `control/src/main.rs` — CLI (`serve`, `logout-all`, `session-token`) + HTTPS server start; `server.rs` — TLS material (self-signed RSA cert under `$VOWIFI_DATA/certs` if none configured) and the dual-stack listener.
-- `control/src/api/` — all HTTP routes (`/api/...`, `/ws`, static WebUI): `mod.rs` (router, `require_login` middleware, `{"detail": ...}` errors, WebSocket), `sim.rs` (readers, PIN ops, cards, provisioning), `instances.rs` (settings, start/stop/reprovision, SMS, calls, softphone/sipinfo), `events.rs` (engine event hook + MO-SMS delivery watcher), `esim.rs`, `session.rs` (`/api/auth/*`).
+- `control/src/api/` — all HTTP routes (`/api/...`, `/ws`, static WebUI): `mod.rs` (router, `require_login` middleware, `{"detail": ...}` errors, WebSocket), `sim.rs` (readers, PIN ops, cards, provisioning), `instances.rs` (settings, start/stop/reprovision, SMS, calls, softphone/sipinfo), `events.rs` (engine event hook + MO-SMS delivery watcher), `widget.rs` (read-only dashboard summary), `esim.rs`, `session.rs` (`/api/auth/*`).
 - `control/src/hub.rs` — shared state + background loops: card monitor, status poller, health/state machine (`apply_health`, auto-recover), reader binding and PIN preflight (`preflight_pin`).
 - `control/src/engine.rs` — engine container lifecycle (mounts, caps, port blocks, dev mounts); `podman.rs` — the minimal Docker-compatible API client it uses.
 - `control/src/config.rs` — `config.yaml` (typed, lenient: unknown keys kept, odd types coerced via `lenient.rs`) + per-instance config, settings defaults, port allocation, `render_instance_json`.
@@ -84,7 +84,7 @@ systemd, firewalld or the user's Podman containers unless the user asks — they
 - **SIM safety**: PIN retries are finite. Never add code paths that retry PIN verification blindly; respect the existing preflight/locked checks (`_preflight_pin_locked`, `pin_keeper.py`). Exclusive PC/SC access (eSIM ops) must stay guarded against a running engine on the same reader.
 - **3GPP behaviour** in `swu_ike.py` (TS 24.302 reject classification + back-off, DPD/liveness, rekey/reauth, RFC 7383 fragmentation) was tuned against live networks — change conservatively and explain the spec reasoning in comments.
 - Asterisk `.conf` values: `;` starts a comment — escape with `escape_pani_for_asterisk`-style helpers when rendering user/carrier strings.
-- **WebUI login** (`auth.py`): every `/api/*` route and `/ws` is behind it automatically. Never add exemptions beyond `/api/auth/*` and the host-address-only `/api/engine/event`, and never accept an empty password or any user but the service's own.
+- **WebUI login** (`auth.rs`): every `/api/*` route and `/ws` is behind it automatically. Never add exemptions beyond `/api/auth/*` and the host-address-only `/api/engine/event`, and never accept an empty password or any user but the service's own. The widget token (`vowifi-control widget-token`, stored hashed) is an alternative credential for the read-only `GET /api/widget` only: never accept it elsewhere, and keep that payload free of numbers, message text and SIM identifiers.
 - Never log or commit secrets: PINs, Ki/OPc, AMI secrets, TLS keys, `.env`, `data/auth.json`.
 
 ## Code style
