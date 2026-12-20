@@ -35,11 +35,11 @@ RUN mkdir -p /out && \
 # Pin the base tag rather than :latest for determinism.
 FROM registry.fedoraproject.org/fedora:40
 
-# pcsc-lite is pinned to a fixed upstream version and built from source (see below), so the
-# engine's PC/SC client library matches the host pcscd EXACTLY across any distro — this is the
-# same PCSC_VERSION the installer pins on the host and the control image uses. Avoids the
-# client/server protocol mismatch that distro-default pcsc-lite packages cause.
-ARG PCSC_VERSION=2.3.3
+# pcsc-lite is a fixed upstream version built from source (see below; same default as install.sh).
+# The host's pcscd may be another version: since 2.4.1 the client falls back to the daemon's
+# protocol (pcscd >= 1.8.26). Keep it >= 2.4.1 — this base image's own package is older and can
+# only talk to a pcscd with exactly its protocol.
+ARG PCSC_VERSION=2.5.5
 
 WORKDIR /home/asterisk-build
 
@@ -60,7 +60,7 @@ RUN dnf -y update && \
 
 # Build pcsc-lite ${PCSC_VERSION} from source (client library + headers). Installs over any
 # distro-provided libpcsclite pulled in by python3-pyscard so pyscard (loads libpcsclite.so.1 at
-# runtime) uses the pinned version and talks the same protocol as the host pcscd.
+# runtime) uses this version, which can talk to the host's pcscd.
 RUN cd /tmp && \
     wget -qO pcsc.tar.gz "https://github.com/LudovicRousseau/PCSC/archive/refs/tags/${PCSC_VERSION}.tar.gz" && \
     tar xf pcsc.tar.gz && cd "PCSC-${PCSC_VERSION}" && \

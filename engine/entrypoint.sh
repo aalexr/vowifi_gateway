@@ -10,8 +10,8 @@
 # start re-runs EAP-AKA WITH the PIN verify, the tunnel self-heals after a rekey/reauth teardown.
 #
 # PC/SC: this container is a pcscd CLIENT — it talks to the HOST pcscd via the bind-mounted
-# /run/pcscd socket. The pcsc-lite client library is pinned to the same version as the host
-# pcscd (see Containerfile PCSC_VERSION) so the client/server protocol always matches.
+# /run/pcscd socket. The pcsc-lite client library (Containerfile PCSC_VERSION) need not be the
+# host's version, only protocol-compatible with it; install.sh checks that.
 set -u
 
 export VOWIFI_RUNDIR="${VOWIFI_RUNDIR:-/run/vowifi}"

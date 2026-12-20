@@ -17,7 +17,7 @@
 //!   * no container IP: AMI is the published host port on loopback (manager.conf permits it).
 //!
 //! PC/SC: engines are pcscd CLIENTS of the host pcscd socket (/run/pcscd); the engine image's
-//! pcsc-lite is pinned to the host's version (Containerfile PCSC_VERSION == install.sh).
+//! pcsc-lite (Containerfile PCSC_VERSION) only has to be protocol-compatible with it.
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};

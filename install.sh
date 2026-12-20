@@ -12,9 +12,9 @@
 # The WebUI is compiled with the host's Node.js (>= NODE_MIN, the current LTS line), which you install.
 #
 # Shared with the host:
-#   - host pcscd owns the reader; containers are its clients over /run/pcscd. pcsc-lite is
-#     version-LOCKED (PCSC_VERSION) between the host and the engine image so the PC/SC
-#     client/server protocol matches (distro defaults differ -> "Failed to establish context").
+#   - host pcscd owns the reader; containers are its clients over /run/pcscd. The distro's
+#     pcscd is used as is when its PC/SC client/server protocol is compatible with the engine
+#     image's pcsc-lite (PCSC_VERSION); otherwise that version is built for the host too.
 #   - the engine image is built from source with all bug-fix patches baked in (engine/patches/*).
 #
 # Usage (as your normal user — NOT root, NOT sudo):
@@ -27,7 +27,7 @@
 #   ./install.sh uninstall [--purge]     # --purge also deletes ./data (+ the control build)
 #
 # PRIVILEGES: root is only needed for one-time host setup, and the script asks sudo for exactly
-# those steps: distro packages, the pinned pcscd / CCID driver, `modprobe tun`, lingering, the
+# those steps: distro packages, pcscd / the CCID driver, `modprobe tun`, lingering, the
 # polkit rule that lets this user reach pcscd, the firewalld service and the SELinux label on
 # the control binary (install / uninstall / build-lpac / patch* / firewall). reload, start/stop/restart,
 # status, logs and autostart never need root.
@@ -51,7 +51,7 @@
 #   VOWIFI_FW_WEBUI_SOURCE6  IPv6 prefixes allowed to the WebUI port   (default: none; "any" = all)
 #   VOWIFI_FW_ZONE6        firewalld zone for those IPv6 rules        (default: the IPv6 uplink's zone)
 #   VOWIFI_LOG_RETENTION   drop journal entries older than this, host-wide (default: none; e.g. 30day)
-#   PCSC_VERSION           pinned pcsc-lite version                   (default 2.3.3)
+#   PCSC_VERSION           pcsc-lite version in the engine image      (default 2.5.5)
 #   EVS_CODEC              1 = build the engine with the EVS codec, downloading the 3GPP
 #                          reference code at build time (default 0; README "Codecs")
 #   LPAC_SRC               optional path to lpac source (for build-lpac)
@@ -111,14 +111,15 @@ LEGACY_CONTROL_IMAGE="localhost/vowifi/control"
 # Instance ids whose engines were running under a rootful install, restarted after migration.
 MIGRATE_RESTART_FILE="$VOWIFI_DATA_DIR/.migrate-restart"
 
-# pcsc-lite version pinned across the host + the engine image so the PC/SC client/server
-# protocol always matches (distro defaults differ -> "Failed to establish context").
-PCSC_VERSION="${PCSC_VERSION:-2.3.3}"
+# pcsc-lite version of the engine image's client library (same default in engine/Containerfile).
+# The host's pcscd may be any version compatible with it (pcsc_compatible); it is also the one we
+# build for a host without such a pcscd. Keep it >= 2.4.1, the first to talk to other versions.
+PCSC_VERSION="${PCSC_VERSION:-2.5.5}"
 # Opt-in EVS codec in the engine image (engine/Containerfile stage "evs"): 1 downloads the 3GPP
 # EVS reference code from 3gpp.org and builds libvocal.so on this machine. Off by default.
 EVS_CODEC="${EVS_CODEC:-0}"
 # Set by ensure_pcscd: 1 if we source-built pcsc-lite on the host (headers already in /usr),
-# 0 if the distro package already matched the pin (need the distro -dev pkg for pyscard headers).
+# 0 if the host's own pcscd is used (need the distro -dev pkg for pyscard headers).
 PCSC_SOURCE_BUILT=0
 # CCID USB driver version, built from source ON THE HOST with local fixes (patches/ccid/*).
 # NOT installed by default — run `./install.sh patch` to build + install it. Needed only
@@ -474,47 +475,72 @@ pcsc_drivers_dir() {
   printf '%s' "${found:-/usr/lib/pcsc/drivers}"
 }
 
-ensure_pcscd() {
-  # We PIN pcsc-lite to $PCSC_VERSION everywhere (host pcscd + container client libs) so the
-  # PC/SC client/server protocol always matches — distro-default versions differ and cause
-  # "Failed to establish context" between a client and the host daemon. The reader is owned by
-  # the HOST pcscd; the control plane and the engine containers are its clients over /run/pcscd.
-  installed_ver=""
-  if have pcscd; then installed_ver=$(pcscd --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1); fi
+# Version of the host's pcscd; empty if there is none.
+host_pcscd_ver() {
+  have pcscd || return 0
+  pcscd --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
+}
 
-  # pcsc-lite's meson defaults to systemdunit=user, so builds by older versions of this script
-  # installed only per-user units: nothing started pcscd as root at boot and the reader vanished
-  # after a reboot. A matching version without a system unit is such a build — redo it.
-  missing_unit=0
-  if [ "$installed_ver" = "$PCSC_VERSION" ] && have systemctl \
-     && ! systemctl cat pcscd.socket >/dev/null 2>&1; then
-    missing_unit=1
+# Can a pcscd and a client library of these two versions talk to each other? Their private socket
+# protocol changes now and then, and a mismatch shows up as "Failed to establish context". Since
+# 2.4.1 both sides fall back to the other's older protocol, so it is enough that the newer of the
+# two knows how. That reaches back to 1.8.26: 1.8.24/25 speak the same protocol 4.4, but their
+# daemon refuses with an error code the client doesn't retry on. Two versions before 2.4.1 may
+# happen to match, but only the same version is sure to.
+pcsc_compatible() {
+  [ "$1" = "$2" ] && return 0
+  if version_ge "$1" "$2"; then newer=$1; older=$2; else newer=$2; older=$1; fi
+  version_ge "$newer" 2.4.1 && version_ge "$older" 1.8.26
+}
+
+# The distro's pcscd + CCID driver.
+pkg_install_pcscd() {
+  if   have apt-get; then pkg_install pcscd libccid
+  elif have pacman;  then pkg_install pcsclite ccid
+  elif have zypper;  then pkg_install pcsc-lite pcsc-ccid
+  else pkg_install pcsc-lite ccid
+  fi
+}
+
+ensure_pcscd() {
+  # The reader is owned by the HOST pcscd; the control plane and the engine containers are its
+  # clients over /run/pcscd. Use the distro's pcscd and let it update normally: it only has to be
+  # protocol-compatible with the engine image's client library ($PCSC_VERSION), not the same
+  # version. Build our own only if the distro has none that is.
+  installed_ver=$(host_pcscd_ver)
+  if [ -z "$installed_ver" ] || [ ! -d "$(pcsc_drivers_dir)/ifd-ccid.bundle" ]; then
+    info "installing the distro's pcscd + CCID driver…"
+    pkg_install_pcscd || warn "could not install the distro's pcscd packages"
+    installed_ver=$(host_pcscd_ver)
   fi
 
-  # Builds by older versions of this script used pcsc-lite's default driver directory even where
-  # the distro's driver is elsewhere (see pcsc_drivers_dir) — redo those too.
-  wrong_drivers=""
-  if [ "$installed_ver" = "$PCSC_VERSION" ]; then
+  rebuild=""
+  if [ -z "$installed_ver" ]; then
+    rebuild="no pcscd on the host"
+  elif ! pcsc_compatible "$installed_ver" "$PCSC_VERSION"; then
+    rebuild="host pcscd $installed_ver can't talk to the engine's pcsc-lite $PCSC_VERSION"
+  elif have systemctl && ! systemctl cat pcscd.socket >/dev/null 2>&1; then
+    # pcsc-lite's meson defaults to systemdunit=user, so builds by older versions of this script
+    # installed only per-user units: nothing started pcscd as root at boot and the reader vanished
+    # after a reboot.
+    rebuild="host pcscd $installed_ver has no system unit (won't start on boot)"
+  else
+    # Builds by older versions of this script used pcsc-lite's default driver directory even where
+    # the distro's driver is elsewhere (see pcsc_drivers_dir).
     built_dir=$(pcscd --version 2>&1 | sed -n 's/.*usbdropdir=\([^ ]*\).*/\1/p')
     if [ -n "$built_dir" ] && [ ! -d "$built_dir/ifd-ccid.bundle" ] \
        && [ -d "$(pcsc_drivers_dir)/ifd-ccid.bundle" ]; then
-      wrong_drivers=$built_dir
+      rebuild="host pcscd $installed_ver looks for drivers in $built_dir, but they are in $(pcsc_drivers_dir)"
     fi
   fi
 
-  if [ "$installed_ver" = "$PCSC_VERSION" ] && [ "$missing_unit" = 0 ] && [ -z "$wrong_drivers" ]; then
-    info "host pcscd already at pinned version $PCSC_VERSION"
+  if [ -z "$rebuild" ]; then
+    info "host pcscd $installed_ver works with the engine's pcsc-lite $PCSC_VERSION — keeping it"
     PCSC_SOURCE_BUILT=0
   else
-    # Install the CCID USB driver from the distro (its IFDHandler ABI is stable across pcscd
-    # 2.x, so the distro driver works with our source-built pcscd), plus build deps.
-    if [ "$missing_unit" = 1 ]; then
-      info "host pcscd $PCSC_VERSION has no system unit (won't start on boot) — rebuilding…"
-    elif [ -n "$wrong_drivers" ]; then
-      info "host pcscd $PCSC_VERSION looks for drivers in $wrong_drivers, but they are in $(pcsc_drivers_dir) — rebuilding…"
-    else
-      info "host pcscd is '${installed_ver:-none}', pinning to $PCSC_VERSION (building from source)…"
-    fi
+    info "$rebuild — building pcsc-lite $PCSC_VERSION from source…"
+    # Build deps, plus the distro's CCID USB driver (its IFDHandler ABI is stable across pcscd
+    # 2.x, so it works with our source-built pcscd).
     if   have apt-get; then
       # Debian 13+/Ubuntu 24.04+ moved systemd.pc (meson's "systemd" dependency) out of the
       # systemd package into systemd-dev; older releases don't have that package at all.
@@ -636,13 +662,26 @@ _build_pcsclite_host() {
 # Containerfile — so an unforced reinstall reuses the existing patched image instead of rebuilding it.
 ensure_engine_image() {
   force="${1:-}"
+  host_ver=$(host_pcscd_ver)
+  stale_pcsc=""
   if [ -z "$force" ] && [ -z "$NOCACHE_FLAG" ] && podman image exists "$ENGINE_IMAGE" >/dev/null 2>&1; then
+    # An image from before the host's pcscd changed may carry a client that can't talk to it.
+    image_ver=$(podman run --rm --network none --entrypoint pkg-config "$ENGINE_IMAGE" --modversion libpcsclite 2>/dev/null || true)
+    if [ -n "$host_ver" ] && [ -n "$image_ver" ] && ! pcsc_compatible "$host_ver" "$image_ver"; then
+      stale_pcsc=1
+      info "the engine image's pcsc-lite $image_ver can't talk to the host's pcscd $host_ver — rebuilding the image; Re-provision each line afterwards"
+    fi
+  fi
+  if [ -n "$host_ver" ] && ! pcsc_compatible "$host_ver" "$PCSC_VERSION"; then
+    warn "PCSC_VERSION=$PCSC_VERSION can't talk to the host's pcscd $host_ver — unset it or use 2.4.1 or newer"
+  fi
+  if [ -z "$force" ] && [ -z "$NOCACHE_FLAG" ] && [ -z "$stale_pcsc" ] && podman image exists "$ENGINE_IMAGE" >/dev/null 2>&1; then
     info "engine image $ENGINE_IMAGE present — reusing (patches from engine/patches/* are baked in). Use 'reload --engines' or '--no-cache' to force a rebuild."
     return
   fi
   # No shortcut for upgrades from a rootful install: root's old engine image predates the
   # rootless SWu changes (unprivileged IKE/NAT-T source ports, forced NAT-T — without them no
-  # tunnel comes up behind pasta) and may carry another pcsc-lite than $PCSC_VERSION, so it is
+  # tunnel comes up behind pasta) and may carry a pcsc-lite the host's pcscd refuses, so it is
   # never reused; migrate_legacy_rootful deletes it and this builds from the current sources.
   info "building engine image ($ENGINE_IMAGE) from source — long; compiles Asterisk+pcsc-lite+Python SWu tunnel deps and bakes engine/patches/*…"
   # shellcheck disable=SC2086
@@ -677,8 +716,8 @@ build_webui() {
 # ------------------------------------------------------------------ control plane (user service)
 # Host packages the control plane BUILD needs: a C toolchain (the Rust linker driver, plus the
 # bundled SQLite and ring's assembly), pkg-config + the pcsc-lite client headers the PC/SC crate
-# links against (from our source build if we did one, else the distro -dev package, whose
-# version already matches the pin since ensure_pcscd aligned it), and curl for rustup. Rust
+# links against (from our source build if we did one, else the distro -dev package, which
+# belongs to the distro pcscd in use), and curl for rustup. Rust
 # itself comes from rustup, per user (ensure_rust): distro toolchains are often older than
 # RUST_MIN. At runtime the binary only needs libpcsclite + libpam (both already on the host).
 ensure_control_deps() {
@@ -1435,8 +1474,8 @@ ${B}VoWiFi→SIP gateway installer${N}  (run as your normal user, not root/sudo)
   $0 patchall             apply both CCID patches (01 + 02); use for SIMs that need the ATR fix
 
 The control plane runs as a systemd --user service of your account; one engine container per
-SIM runs in your rootless Podman (pasta networking). pcsc-lite is version-locked ($PCSC_VERSION)
-between the host and the engine image.
+SIM runs in your rootless Podman (pasta networking). They use the host's
+pcscd; the engine image carries pcsc-lite $PCSC_VERSION.
 
 Env: VOWIFI_PORT(=$VOWIFI_PORT) VOWIFI_DATA_DIR(=$VOWIFI_DATA_DIR) VOWIFI_ADVERTISE_ADDR(auto)
      VOWIFI_BIND(=$VOWIFI_BIND) VOWIFI_TLS(=$VOWIFI_TLS) VOWIFI_TRUSTED_PROXIES VOWIFI_FW_INSTANCES(=10) VOWIFI_FW_ZONE(auto) VOWIFI_FW_SOURCE(auto) VOWIFI_FW_WEBUI_SOURCE6(none) VOWIFI_FW_ZONE6(auto) PCSC_VERSION(=$PCSC_VERSION)
