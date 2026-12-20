@@ -167,6 +167,7 @@ pub async fn start(inst: &Instance, settings: &Settings) -> anyhow::Result<Strin
             "ami_usim.py",
             "render.py",
             "notify.py",
+            "healthcheck.py",
             "swu_ike.py",
         ] {
             binds.push(format!("{}:/usr/local/bin/{f}:ro", eng.join(f).display()));

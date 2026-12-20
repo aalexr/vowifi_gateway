@@ -621,7 +621,8 @@ ensure_engine_image() {
   if [ "$EVS_CODEC" = 1 ]; then
     info "EVS_CODEC=1: downloading the 3GPP EVS reference code and building libvocal.so into the image (for your own use only)"
   fi
-  podman build $NOCACHE_FLAG --build-arg "PCSC_VERSION=$PCSC_VERSION" --build-arg "EVS_CODEC=$EVS_CODEC" \
+  # --format docker: the default OCI format drops the Containerfile's HEALTHCHECK.
+  podman build --format docker $NOCACHE_FLAG --build-arg "PCSC_VERSION=$PCSC_VERSION" --build-arg "EVS_CODEC=$EVS_CODEC" \
     -t "$ENGINE_IMAGE" "$REPO_DIR/engine"
   info "engine image built"
 }
