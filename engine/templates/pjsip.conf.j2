@@ -62,15 +62,20 @@ allow={{ codec }}
 ; Enables SDP b=AS/RS/RR. The fork sizes b=AS per call for the negotiated codecs; this value
 ; (render.py) is only the fallback for codecs it cannot size.
 bw_value={{ ims_bw }}
-; Incoming calls: answer in the CARRIER's offer order (prefer:pending), so the first codec of
+; Incoming calls: answer in the CARRIER's offer order, filtered to the codecs of the allow list
+; above (incoming_call_offer_pref=remote: remote order, intersect, all), so the first codec of
 ; the carrier's offer that we support comes first - what phones do (they take the caller's
 ; first codec; on Beeline RU the caller's codecs come before the network's appended ones).
+; The order is built per call from the offer. Not codec_prefs_incoming_offer: this Asterisk
+; parses it but nothing reads it, so the default (local: OUR allow order) applied and
+; Beeline's AMR-WB-first offer was answered EVS first (2026-11-15).
 ; The MT 183/200 SDP comes from the pjmedia negotiator, which the fork (res_pjsip_session.c)
-; puts into answer-multiple-codecs mode unless preferred_codec_only is set. Keep the
+; answers in the order of the local SDP built from that list (prefer_remote_codec_order is
+; off) and puts into answer-multiple-codecs mode unless preferred_codec_only is set. Keep the
 ; multi-codec answer: MTS RU (Lucent P-CSCF) re-offers the chosen codec in the PRACK only then,
 ; and with a single-codec answer never sends media (no audio on incoming calls); O2/Vodafone DE
 ; and Beeline RU (2026-11-12) work with it.
-codec_prefs_incoming_offer=prefer:pending,operation:intersect,keep:first,transcode:allow
+incoming_call_offer_pref=remote
 preferred_codec_only=no
 outbound_auth=volte_ims
 aors=volte_ims
@@ -218,15 +223,17 @@ allow=alaw
 allow=opus
 allow=amr
 ; Use OUR order, not the other side's, in every direction:
-; - incoming_offer (calls from the client): Asterisk's default (prefer:pending) follows the
-;   client's order, so a client listing opus (or PCM) first would get it.
-; - outgoing_offer (carrier calls to the client) is NOT set here: chan_pjsip builds that offer
-;   from the carrier channel's caps and ignores prefer:configured. The dialplan sets it with
-;   PJSIP_MEDIA_OFFER instead ([local_offer] in extensions.conf).
-; - incoming_answer: with prefer:configured Asterisk uses AMR-WB (else G.722) whenever the
-;   client's answer lists it, whatever the client put first.
-codec_prefs_incoming_offer=prefer:configured,operation:intersect,keep:all,transcode:allow
-codec_prefs_incoming_answer=prefer:configured,operation:intersect,keep:all,transcode:allow
+; - incoming offers (calls from the client): incoming_call_offer_pref=local (the default; set
+;   for clarity) answers in the allow order above, so a client listing opus (or PCM) first
+;   still gets AMR-WB, else G.722.
+; - outgoing offers (carrier calls to the client): chan_pjsip builds them from the carrier
+;   channel's caps, so the dialplan sets them with PJSIP_MEDIA_OFFER ([local_offer] in
+;   extensions.conf).
+; - the client's answer: res_pjsip_sdp_rtp takes the codecs common to the answer and the allow
+;   list in the allow order, so AMR-WB (else G.722) wins whenever the answer lists it, whatever
+;   the client put first. No option controls this.
+; The codec_prefs_* options are parsed by this Asterisk but never read: don't use them.
+incoming_call_offer_pref=local
 rtp_symmetric=yes
 force_rport=yes
 rewrite_contact=yes
