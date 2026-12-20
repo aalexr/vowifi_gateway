@@ -25,7 +25,6 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from Crypto.Cipher import AES
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from smartcard.System import readers
 from smartcard.util import toHexString,toBytes
 try:
     from smartcard.scard import SCardBeginTransaction, SCardEndTransaction, SCARD_LEAVE_CARD
@@ -36,6 +35,9 @@ except Exception:                     # pragma: no cover
 from CryptoMobile.Milenage import Milenage
 
 from card.USIM import *
+
+# after the star import, which may bring its own readers()
+from pcsc_ctx import note_verify, pin_refused, readers
 
 requests.packages.urllib3.disable_warnings()
 
@@ -6076,7 +6078,7 @@ def _swu_norm_iccid(s):
     return (s or "").strip().lower().rstrip("f")
 
 
-def _swu_verify_chv1(conn, pin):
+def _swu_verify_chv1(conn, pin, iccid):
     """Non-consuming tries probe, then VERIFY if needed. PUK-safe (never spend below 2 tries)."""
     d, s1, s2 = conn.transmit(toBytes("0020000100"))         # VERIFY, empty body
     if (s1, s2) == (0x90, 0x00):
@@ -6088,8 +6090,14 @@ def _swu_verify_chv1(conn, pin):
     elif (s1, s2) == (0x69, 0x83):
         print("VoWiFi: CHV1 blocked")
         return False
+    tries = s2 & 0x0F if s1 == 0x63 else None
+    refused = pin_refused(iccid, tries)
+    if refused:
+        print("VoWiFi: not sending the PIN again, this card refused it (sw=%s)" % refused)
+        return False
     body = [ord(c) for c in pin] + [0xFF] * (8 - len(pin))
     d, s1, s2 = conn.transmit(toBytes("00200001") + [0x08] + body)
+    note_verify(iccid, tries, s1, s2)
     ok = (s1, s2) == (0x90, 0x00)
     print("VoWiFi: VERIFY CHV1 %s before AUTHENTICATE" % ("ok" if ok else "FAILED sw=%02x%02x" % (s1, s2)))
     return ok
@@ -6107,7 +6115,48 @@ def _pcsc_hcard(conn):
     return None
 
 
+def _swu_current_reader_index(startup_index):
+    """Live index of the reader holding this line's SIM: by USB port, else by ICCID (no PIN
+    needed), else `startup_index`."""
+    idx = _index_for_port(os.environ.get("USIM_READER_PORT", "").strip())
+    if idx is not None:
+        return idx
+    want = _swu_norm_iccid(os.environ.get("USIM_ICCID", ""))
+    if not want:
+        return startup_index
+    rlist = readers()
+    order = sorted(range(len(rlist)), key=lambda i: i != startup_index)   # likeliest first
+    for i in order:
+        conn = None
+        try:
+            conn = rlist[i].createConnection()
+            conn.connect(disposition=SCARD_LEAVE_CARD)   # may be another line's card
+            hcard = _pcsc_hcard(conn) if SCardBeginTransaction else None
+            if hcard is not None:
+                SCardBeginTransaction(hcard)
+            try:
+                got = _swu_norm_iccid(_swu_read_iccid(conn))
+            finally:
+                if hcard is not None:
+                    SCardEndTransaction(hcard, SCARD_LEAVE_CARD)
+        except Exception:
+            continue                                     # empty or unusable reader
+        finally:
+            try:
+                conn.disconnect()
+            except Exception:
+                pass
+        if got == want:
+            if i != startup_index:
+                swu_log("reader bind: this line's SIM is now at index %d (was %d)" % (i, startup_index))
+            return i
+    return startup_index
+
+
 def _read_res_ck_ik_pin(reader_index, rand, autn, pin):
+    # This process outlives pcscd restarts, which can renumber the readers: look the index up
+    # again for every (re)auth instead of trusting the one resolved at startup.
+    reader_index = _swu_current_reader_index(int(reader_index))
     r = readers()
     conn = r[int(reader_index)].createConnection()
     conn.connect()
@@ -6133,7 +6182,7 @@ def _read_res_ck_ik_pin(reader_index, rand, autn, pin):
             print("VoWiFi: ADF.USIM select failed")
             return None, None, None
         if pin:
-            _swu_verify_chv1(conn, pin)
+            _swu_verify_chv1(conn, pin, got)
         # AUTHENTICATE (AKA security context): 00 88 00 81 22 10 <RAND> 10 <AUTN>
         apdu = "00880081" + "22" + "10" + rand.upper() + "10" + autn.upper()
         d, s1, s2 = conn.transmit(toBytes(apdu))
@@ -6191,7 +6240,7 @@ try:
         SCARD_SCOPE_USER as _SC_SCOPE_USER, SCARD_SHARE_DIRECT as _SC_SHARE_DIRECT,
         SCARD_LEAVE_CARD as _SC_LEAVE, SCARD_PROTOCOL_T0 as _SC_T0,
         SCARD_PROTOCOL_T1 as _SC_T1, SCARD_ATTR_CHANNEL_ID as _SC_CHANNEL_ID,
-        SCARD_S_SUCCESS as _SC_OK,
+        SCARD_S_SUCCESS as _SC_OK, SCardReleaseContext as _SCRelease,
     )
     _SC_PORT_OK = True
 except Exception:                        # pragma: no cover
@@ -6202,7 +6251,7 @@ def _reader_bus_dev(reader_name):
     """(bus, devnum) via SCARD_ATTR_CHANNEL_ID (SHARE_DIRECT, no card / no APDU), or None."""
     if not _SC_PORT_OK:
         return None
-    hcard = None
+    hctx = hcard = None
     try:
         hr, hctx = _SCEstablish(_SC_SCOPE_USER)
         if hr != _SC_OK:
@@ -6223,6 +6272,11 @@ def _reader_bus_dev(reader_name):
         if hcard is not None:
             try:
                 _SCDisconnect(hcard, _SC_LEAVE)
+            except Exception:
+                pass
+        if hctx is not None:             # else every call leaks one of pcscd's limited contexts
+            try:
+                _SCRelease(hctx)
             except Exception:
                 pass
 
@@ -6246,27 +6300,34 @@ def _usb_port_path(bus, devnum):
     return None
 
 
+def _index_for_port(port):
+    """Live index of the reader at USB port `port`, or None."""
+    if not port:
+        return None
+    for i, r in enumerate(readers()):
+        bd = _reader_bus_dev(str(r))
+        if bd and _usb_port_path(bd[0], bd[1]) == port:
+            return i
+    return None
+
+
 def resolve_reader_index_by_port(port, fallback_index):
     """Return the live PC/SC reader index whose physical USB port == `port`, or `fallback_index`
     if it can't be resolved (no port configured, port absent, or PC/SC/sysfs unavailable)."""
     if not port:
         return fallback_index
     try:
-        rlist = readers()
+        i = _index_for_port(port)
     except Exception as e:  # noqa
         swu_log("reader bind: PC/SC unavailable (%r); using index %s" % (e, fallback_index))
         return fallback_index
-    for i, r in enumerate(rlist):
-        bd = _reader_bus_dev(str(r))
-        if not bd:
-            continue
-        if _usb_port_path(bd[0], bd[1]) == port:
-            if str(i) != str(fallback_index):
-                swu_log("reader bind: USB port %s is at index %d (was -m %s) -> using %d"
-                        % (port, i, fallback_index, i))
-            else:
-                swu_log("reader bind: USB port %s confirmed at index %d" % (port, i))
-            return i
+    if i is not None:
+        if str(i) != str(fallback_index):
+            swu_log("reader bind: USB port %s is at index %d (was -m %s) -> using %d"
+                    % (port, i, fallback_index, i))
+        else:
+            swu_log("reader bind: USB port %s confirmed at index %d" % (port, i))
+        return i
     swu_log("reader bind: USB port %s not found on any reader; using fallback index %s"
             % (port, fallback_index))
     return fallback_index

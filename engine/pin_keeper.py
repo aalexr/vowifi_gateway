@@ -6,7 +6,7 @@ Why: swu_ike's EAP-AKA (IKE) and Asterisk's ims_aka (SIP) both run AUTHENTICATE 
 the USIM, which requires CHV1 verified. Empirically, PIN verification persists at the card
 level across separate PC/SC connections as long as the card stays powered. So we verify
 once, then hold an idle connection open and only re-verify when the card is re-inserted /
-reset. We do NOT poll with SELECTs (that would race with swu_ike/ami_usim APDU sequences,
+reset, or when the host's pcscd restarted (our connection dies with it). We do NOT poll with SELECTs (that would race with swu_ike/ami_usim APDU sequences,
 which pcscd does not serialize as groups).
 
 Config via env (set by entrypoint from /config/instance.json):
@@ -16,20 +16,24 @@ Config via env (set by entrypoint from /config/instance.json):
 
 Writes JSON status to $VOWIFI_RUNDIR/pin_status.json:
   {"state": "...", "tries_left": N, "reader": "...", "ts": ...}
-States: NO_READER, NO_CARD, PIN_DISABLED, VERIFIED, WRONG_PIN, PIN_BLOCKED, ERROR
+States: NO_READER, NO_CARD, PIN_DISABLED, VERIFIED, WRONG_PIN, PIN_BLOCKED,
+        PIN_ERROR (the card answered VERIFY with an unexpected status word; not retried),
+        WRONG_CARD (another SIM is in the reader), ERROR (no access to the card; reconnecting)
 Exit code is always 0 while running; it loops forever. A non-recoverable PIN problem
 (WRONG_PIN / PIN_BLOCKED) is reported in status and the process keeps running so the
-manager can surface it (it will retry on next card insert).
+manager can surface it. A PIN the card rejected is not sent to that card again in this
+engine run, by any client (see pcsc_ctx.py), unless its tries counter went up in the meantime.
 """
 import json
 import os
 import sys
 import time
 
-from smartcard.System import readers
 from smartcard.util import toBytes, toHexString
 from smartcard.Exceptions import NoCardException, CardConnectionException
 from smartcard.scard import SCardBeginTransaction, SCardEndTransaction, SCARD_LEAVE_CARD
+
+from pcsc_ctx import connection_lost, note_verify, pin_refused, readers
 
 
 def _hcard(conn):
@@ -68,6 +72,7 @@ class _Tx:
 
 RUNDIR = os.environ.get("VOWIFI_RUNDIR", "/run/vowifi")
 STATUS_PATH = os.path.join(RUNDIR, "pin_status.json")
+PROBE_SECS = 2     # held-connection check; must beat the manager's shortest retry budget (5 s)
 MIN_TRIES = 2  # never spend the PIN when only this many attempts remain (avoid PUK lock)
 
 
@@ -193,7 +198,7 @@ try:
         SCARD_SCOPE_USER as _SC_SCOPE_USER, SCARD_SHARE_DIRECT as _SC_SHARE_DIRECT,
         SCARD_LEAVE_CARD as _SC_LEAVE, SCARD_PROTOCOL_T0 as _SC_T0,
         SCARD_PROTOCOL_T1 as _SC_T1, SCARD_ATTR_CHANNEL_ID as _SC_CHANNEL_ID,
-        SCARD_S_SUCCESS as _SC_OK,
+        SCARD_S_SUCCESS as _SC_OK, SCardReleaseContext as _SCRelease,
     )
     _SC_PORT_OK = True
 except Exception:                        # pragma: no cover
@@ -203,7 +208,7 @@ except Exception:                        # pragma: no cover
 def _reader_bus_dev(reader_name):
     if not _SC_PORT_OK:
         return None
-    hcard = None
+    hctx = hcard = None
     try:
         hr, hctx = _SCEstablish(_SC_SCOPE_USER)
         if hr != _SC_OK:
@@ -224,6 +229,11 @@ def _reader_bus_dev(reader_name):
         if hcard is not None:
             try:
                 _SCDisconnect(hcard, _SC_LEAVE)
+            except Exception:
+                pass
+        if hctx is not None:             # else every call leaks one of pcscd's limited contexts
+            try:
+                _SCRelease(hctx)
             except Exception:
                 pass
 
@@ -403,7 +413,17 @@ def ensure_pin(reader_spec, pin):
                              detail=f"refusing verify with only {tries} tries left (PUK risk)")
                 return conn
 
+            # Reconnecting (pcscd restart, re-insert) must not spend another try on a PIN this card
+            # already refused, whichever client sent it.
+            refused = pin_refused(got, tries)
+            if refused:
+                write_status("WRONG_PIN" if refused.startswith("63") else "PIN_ERROR",
+                             tries_left=tries, reader=rname,
+                             detail=f"PIN already refused by this card (sw={refused}); not sent again")
+                return conn
+
             s1, s2 = verify_pin(conn, pin)
+            note_verify(got, tries, s1, s2)
             if (s1, s2) == (0x90, 0x00):
                 write_status("VERIFIED", tries_left=3, reader=rname)
                 return conn
@@ -413,7 +433,7 @@ def ensure_pin(reader_spec, pin):
             if (s1, s2) == (0x69, 0x83):
                 write_status("PIN_BLOCKED", tries_left=0, reader=rname)
                 return conn
-            write_status("ERROR", reader=rname, detail=f"verify sw={s1:02x}{s2:02x}")
+            write_status("PIN_ERROR", tries_left=tries, reader=rname, detail=f"verify sw={s1:02x}{s2:02x}")
             return conn
     except Exception as e:  # noqa
         write_status("ERROR", reader=rname, detail=repr(e))
@@ -434,7 +454,7 @@ def main():
     # ami_usim (SIP IMS-AKA). We do NOT poll the card (polling races with their APDU
     # sequences); we only re-acquire if the held connection genuinely dies.
     conn = None
-    idle_ticks = 0
+    last_list = time.monotonic()
     while True:
         try:
             if conn is None:
@@ -442,13 +462,21 @@ def main():
                 if conn is None:
                     time.sleep(3)
                     continue
-                idle_ticks = 0
-            time.sleep(5)
-            idle_ticks += 1
-            # Rare, cheap liveness probe via a SEPARATE short-lived shared connection so we
-            # never disturb the held connection's selected file / PIN state. Every ~60s.
-            if idle_ticks >= 12:
-                idle_ticks = 0
+                last_list = time.monotonic()
+            time.sleep(PROBE_SECS)
+            # No APDU, so it can't disturb the other clients. Frequent, because until we report it
+            # the manager takes a failed re-auth for a tunnel fault and may stop the engine.
+            if connection_lost(conn):
+                log("pcscd restarted; reconnecting")
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass
+                conn = None
+                continue
+            # Rare, cheap presence check that only lists the readers. Every ~60s.
+            if time.monotonic() - last_list >= 60:
+                last_list = time.monotonic()
                 if not _card_present(reader_spec):
                     log("card removed; will re-verify on re-insert")
                     try:

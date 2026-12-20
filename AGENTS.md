@@ -12,7 +12,7 @@ server, with SMS and eSIM (lpac) management. Two planes:
 
 | Plane | Where | What |
 |-------|-------|------|
-| **engine** (one container per SIM) | `engine/` | `swu_ike.py` (pure-Python SWu IKEv2 + EAP-AKA + userspace ESP on `ipsec0`), sysmocom Asterisk (IMS PJSIP), USIM bridges (`pin_keeper.py`, `ami_usim.py`), `notify.py` event hook |
+| **engine** (one container per SIM) | `engine/` | `swu_ike.py` (pure-Python SWu IKEv2 + EAP-AKA + userspace ESP on `ipsec0`), sysmocom Asterisk (IMS PJSIP), USIM bridges (`pin_keeper.py`, `ami_usim.py`; all PC/SC clients list readers via `pcsc_ctx.py`, which survives pcscd restarts), `notify.py` event hook |
 | **control** (singleton) | `control/` + `webui/` | Rust manager (axum/tokio; Docker-compatible API client against the user's Podman socket, PC/SC via the `pcsc` crate, SQLite via rusqlite, PAM via libpam at runtime) + Preact (via `preact/compat`)/Vite/Tailwind WebUI served by the manager |
 
 Everything runs **rootless** under the installing user: the control plane is a native binary (`control/bin/vowifi-control`, built by `install.sh` with a per-user rustup toolchain) +

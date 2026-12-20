@@ -512,6 +512,12 @@ and an engine that comes up anyway (boot, self-heal restart) leaves the card alo
 `swu_ike` and `ami_usim` read the ICCID first and never send this line's PIN to another SIM. Insert
 the line's own SIM (it may go in any reader: the line follows its ICCID) and start it again.
 
+**`NO_CARD` — "The engine can't access the SIM (card reader or pcscd error)":**  
+The engine lost its reader or the host's `pcscd`. Calls in progress continue, but the line can't
+re-authenticate until the SIM is reachable. A `pcscd` restart heals by itself, within seconds,
+without restarting the line; a PIN the SIM already refused is not sent again on such a reconnect. If
+it stays, check `systemctl status pcscd` and the reader.
+
 **`REGISTERING` → timeout:**  
 The tunnel is up (so the SIM already passed EAP-AKA), but IMS-AKA on `REGISTER` fails. The gateway never sees Ki/OPc — `ami_usim.py` forwards each SIP challenge to the card's AUTHENTICATE command — so check `usim_status.json` in the instance's run dir (`/run/vowifi` inside the engine): `AUTH_FAIL` means the card rejected the challenge, `PIN_FAIL`/`NO_CARD` means the SIP auth path can't reach the card (PIN or reader binding). If the card answers (`AUTH_OK`) and the network still rejects, the line is most likely not provisioned for IMS / Wi-Fi Calling — check with your carrier.
 

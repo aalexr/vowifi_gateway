@@ -165,6 +165,7 @@ pub async fn start(inst: &Instance, settings: &Settings) -> anyhow::Result<Strin
         for f in [
             "pin_keeper.py",
             "ami_usim.py",
+            "pcsc_ctx.py",
             "render.py",
             "notify.py",
             "healthcheck.py",

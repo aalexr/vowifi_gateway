@@ -11,7 +11,7 @@
 //! port. For USB readers CHANNEL_ID is a little-endian u32 0x0020_0000 | bus<<8 | devnum. The
 //! query uses a SHARE_DIRECT connection: no card needed, no APDU sent, so a card an engine is
 //! using is not disturbed. Best-effort throughout: an unresolvable reader is simply omitted.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use pcsc::Attribute;
 
@@ -48,9 +48,9 @@ fn port_path_for(bus: u32, devnum: u32) -> Option<String> {
     None
 }
 
-/// {live index: USB port path} for every resolvable reader. Blocking.
-pub fn reader_port_paths() -> BTreeMap<usize, String> {
-    let mut out = BTreeMap::new();
+/// (live index, reader name, USB port path) for every resolvable reader. Blocking.
+fn scan() -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
     // One context for the whole scan, released on drop (pcscd caps clients at 200 contexts and
     // this runs on API polls).
     let Ok(ctx) = card::context() else { return out };
@@ -62,10 +62,21 @@ pub fn reader_port_paths() -> BTreeMap<usize, String> {
         if let Some((bus, dev)) = channel_id_bus_dev(&ctx, &name)
             && let Some(p) = port_path_for(bus, dev)
         {
-            out.insert(i, p);
+            out.push((i, name.into_owned(), p));
         }
     }
     out
+}
+
+/// {live index: USB port path}. Blocking.
+pub fn reader_port_paths() -> BTreeMap<usize, String> {
+    scan().into_iter().map(|(i, _, p)| (i, p)).collect()
+}
+
+/// {reader name: USB port path}. Names carry an enumeration suffix, so a pcscd restart can swap
+/// those of two identical readers. Blocking.
+pub fn ports_by_name() -> HashMap<String, String> {
+    scan().into_iter().map(|(_, n, p)| (n, p)).collect()
 }
 
 pub fn port_for_index(index: usize) -> Option<String> {
