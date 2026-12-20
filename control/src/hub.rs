@@ -165,6 +165,8 @@ pub struct Hub {
     reader_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     lpa_busy: Mutex<IndexSet<String>>,
     sms_reports: Mutex<HashMap<String, VecDeque<SmsReport>>>,
+    /// Last state broadcast per instance (the poller refreshes it every few seconds).
+    last_states: Mutex<HashMap<String, State>>,
 }
 
 impl Hub {
@@ -183,6 +185,7 @@ impl Hub {
             reader_locks: Default::default(),
             lpa_busy: Default::default(),
             sms_reports: Default::default(),
+            last_states: Default::default(),
         })
     }
 
@@ -217,7 +220,13 @@ impl Hub {
         let _ = self.ws.send(WsOut::CloseAll);
     }
 
+    /// The state last broadcast for `iid`; None before the poller's first pass.
+    pub fn last_state(&self, iid: &str) -> Option<State> {
+        lock(&self.last_states).get(iid).copied()
+    }
+
     pub fn broadcast_status(&self, iid: &str, st: &Status) {
+        lock(&self.last_states).insert(iid.to_string(), st.state);
         let mut m = Map::new();
         m.insert("type".into(), json!("status"));
         m.insert("instance".into(), json!(iid));

@@ -5,7 +5,8 @@
 //! structured codes (`pin_required`, `card_mismatch`, `duplicate_sip_username`, ...).
 //!
 //! Every /api route and /ws sits behind the WebUI login (auth.rs); the only exemptions are
-//! /api/auth/* and the host-address-only /api/engine/event (`require_login`).
+//! /api/auth/* and the host-address-only /api/engine/event (`require_login`). /api/widget
+//! accepts the read-only widget token as an alternative to a session.
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ mod events;
 mod instances;
 mod session;
 mod sim;
+mod widget;
 
 pub type AppState = Arc<Hub>;
 
@@ -191,7 +193,12 @@ async fn require_login(
                 })
                 .await
         } else {
+            let authorization = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
             auth::allowed(&path, Some(ip), c.as_deref())
+                || auth::widget_allowed(&path, authorization)
         };
         if !allowed {
             if path == auth::ENGINE_PATH {
@@ -338,6 +345,7 @@ pub fn router(hub: AppState) -> Router {
         .route("/api/instances/{iid}/softphone", get(instances::softphone))
         .route("/api/instances/{iid}/sipinfo", get(instances::sipinfo))
         .route("/api/engine/event", post(events::engine_event))
+        .route(auth::WIDGET_PATH, get(widget::summary))
         .route("/api/esim/status", get(esim::status))
         .route("/api/esim/chip", get(esim::chip))
         .route("/api/esim/profiles", get(esim::profiles))

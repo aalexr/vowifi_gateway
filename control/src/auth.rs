@@ -20,6 +20,10 @@
 //!   * Cookie: HttpOnly, Secure, SameSite=Strict (also the CSRF defence), 30 days, value =
 //!     base64url(json{exp,user}) "." base64url(HMAC-SHA256) with a random key kept in
 //!     $VOWIFI_DATA/auth.json (0600). "Log out everywhere" rotates that key.
+//!   * Widget token: an optional bearer token (`vowifi-control widget-token`) accepted for
+//!     GET /api/widget ONLY, for dashboards that can't log in. Only its SHA-256 is stored (also
+//!     in auth.json); none created = session only. Independent of the session key:
+//!     "Log out everywhere" keeps it, `widget-token --revoke` removes it.
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
@@ -32,7 +36,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 use crate::config;
 
@@ -68,20 +72,34 @@ pub fn service_user() -> String {
 struct KeyCache {
     mtime: Option<i128>,
     secret: Option<Vec<u8>>,
+    widget_hash: Option<Vec<u8>>,
 }
 
 static KEY: Mutex<KeyCache> = Mutex::new(KeyCache {
     mtime: None,
     secret: None,
+    widget_hash: None,
 });
 
+/// New session key; the widget token (if any and readable) is kept.
 fn rotate_locked(cache: &mut KeyCache) -> anyhow::Result<()> {
+    let mut secret = [0u8; 32];
+    rand::fill(&mut secret);
+    let mut doc = json!({"secret": hex::encode(secret), "rotated": now() as i64});
+    let old = fs::read_to_string(auth_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Some(h) = old.as_ref().and_then(|v| v.get(WIDGET_HASH)) {
+        doc[WIDGET_HASH] = h.clone();
+    }
+    write_locked(cache, &doc)
+}
+
+/// Replace auth.json atomically (0600) and drop the cache.
+fn write_locked(cache: &mut KeyCache, doc: &Value) -> anyhow::Result<()> {
     let path = auth_path();
     fs::create_dir_all(config::data_dir())?;
     let tmp = path.with_extension("json.tmp");
-    let mut secret = [0u8; 32];
-    rand::fill(&mut secret);
-    let body = json!({"secret": hex::encode(secret), "rotated": now() as i64}).to_string();
     {
         use std::io::Write;
         let mut f = fs::OpenOptions::new()
@@ -90,22 +108,30 @@ fn rotate_locked(cache: &mut KeyCache) -> anyhow::Result<()> {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
-        f.write_all(body.as_bytes())?;
+        f.write_all(doc.to_string().as_bytes())?;
     }
     fs::rename(&tmp, &path)?;
     cache.mtime = None;
     cache.secret = None;
+    cache.widget_hash = None;
     Ok(())
 }
 
 /// The current signing key, or None (fail closed) if auth.json is unreadable.
 fn session_key() -> Option<Vec<u8>> {
     let mut cache = KEY.lock().unwrap_or_else(|e| e.into_inner());
+    refresh_locked(&mut cache)?;
+    cache.secret.clone()
+}
+
+/// Bring the cache in step with auth.json (created if missing; re-read when its mtime moved, so
+/// the CLI's changes reach a running manager).
+fn refresh_locked(cache: &mut KeyCache) -> Option<()> {
     let path = auth_path();
     let meta = match fs::metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Err(e) = rotate_locked(&mut cache) {
+            if let Err(e) = rotate_locked(cache) {
                 tracing::error!("cannot create {}: {e:#}", path.display());
                 return None;
             }
@@ -118,15 +144,17 @@ fn session_key() -> Option<Vec<u8>> {
     };
     let mtime = meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128;
     if cache.mtime != Some(mtime) {
-        let secret = fs::read_to_string(&path)
+        let doc = fs::read_to_string(&path)
             .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| {
-                v.get("secret")
-                    .and_then(Value::as_str)
-                    .and_then(|s| hex::decode(s).ok())
-            })
-            .filter(|s| !s.is_empty());
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let hex_field = |k: &str| {
+            doc.as_ref()
+                .and_then(|v| v.get(k))
+                .and_then(Value::as_str)
+                .and_then(|s| hex::decode(s).ok())
+                .filter(|s| !s.is_empty())
+        };
+        let secret = hex_field("secret");
         if secret.is_none() {
             tracing::error!(
                 "cannot read {}; no WebUI session is valid until \
@@ -136,8 +164,9 @@ fn session_key() -> Option<Vec<u8>> {
         }
         cache.mtime = Some(mtime);
         cache.secret = secret;
+        cache.widget_hash = hex_field(WIDGET_HASH);
     }
-    cache.secret.clone()
+    Some(())
 }
 
 pub fn logout_everywhere() -> anyhow::Result<()> {
@@ -145,6 +174,75 @@ pub fn logout_everywhere() -> anyhow::Result<()> {
     rotate_locked(&mut cache)?;
     tracing::info!("WebUI session key rotated: every session logged out");
     Ok(())
+}
+
+// --------------------------------------------------------------------------- widget token
+/// auth.json key: hex SHA-256 of the widget token.
+const WIDGET_HASH: &str = "widget_token_sha256";
+
+/// Store (or with None remove) the widget token's hash, keeping everything else in auth.json.
+fn set_widget_hash(hash: Option<String>) -> anyhow::Result<()> {
+    let mut cache = KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if refresh_locked(&mut cache).is_none() || cache.secret.is_none() {
+        anyhow::bail!("{} is unreadable", auth_path().display());
+    }
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(auth_path())?)?;
+    let map = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("{} is not an object", auth_path().display()))?;
+    match hash {
+        Some(h) => {
+            map.insert(WIDGET_HASH.into(), h.into());
+        }
+        None => {
+            map.remove(WIDGET_HASH);
+        }
+    }
+    write_locked(&mut cache, &doc)
+}
+
+/// Create the widget token, replacing any earlier one. Returned once, never stored in clear.
+pub fn new_widget_token() -> anyhow::Result<String> {
+    let mut raw = [0u8; 32];
+    rand::fill(&mut raw);
+    let token = b64(&raw);
+    set_widget_hash(Some(hex::encode(Sha256::digest(token.as_bytes()))))?;
+    Ok(token)
+}
+
+pub fn revoke_widget_token() -> anyhow::Result<()> {
+    set_widget_hash(None)
+}
+
+/// The token of an `Authorization: Bearer` header value.
+fn bearer(header: &str) -> Option<&str> {
+    let (scheme, token) = header.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+fn token_matches(token: &str, hash: &[u8]) -> bool {
+    // Comparing digests: timing reveals nothing usable about a random 256-bit token.
+    Sha256::digest(token.as_bytes()).as_slice() == hash
+}
+
+/// True if `authorization` (the header value) carries the current widget token and `path` is the
+/// one route it is good for.
+pub fn widget_allowed(path: &str, authorization: Option<&str>) -> bool {
+    if path != WIDGET_PATH {
+        return false;
+    }
+    let Some(token) = authorization.and_then(bearer) else {
+        return false;
+    };
+    let hash = {
+        let mut cache = KEY.lock().unwrap_or_else(|e| e.into_inner());
+        if refresh_locked(&mut cache).is_none() {
+            return false;
+        }
+        cache.widget_hash.clone()
+    };
+    hash.is_some_and(|h| token_matches(token, &h))
 }
 
 // ------------------------------------------------------------------------------- sessions
@@ -588,6 +686,8 @@ pub static THROTTLE: Throttle = Throttle::new();
 
 // -------------------------------------------------------------------------- request policy
 pub const ENGINE_PATH: &str = "/api/engine/event";
+/// Behind the login like any other route, but the widget token opens it too (widget_allowed).
+pub const WIDGET_PATH: &str = "/api/widget";
 
 pub fn needs_auth(path: &str) -> bool {
     if path.starts_with("/api/auth/") || path == ENGINE_PATH {
@@ -619,10 +719,28 @@ mod tests {
         assert!(needs_auth("/api/instances"));
         assert!(needs_auth("/ws"));
         assert!(needs_auth("/api"));
+        assert!(needs_auth(WIDGET_PATH));
         assert!(!needs_auth("/api/auth/login"));
         assert!(!needs_auth("/api/engine/event"));
         assert!(!needs_auth("/assets/index.js"));
         assert!(!needs_auth("/"));
+    }
+
+    #[test]
+    fn widget_token_checks() {
+        assert_eq!(bearer("Bearer abc"), Some("abc"));
+        assert_eq!(bearer("bearer  abc "), Some("abc"));
+        assert_eq!(bearer("Basic abc"), None);
+        assert_eq!(bearer("Bearer "), None);
+        assert_eq!(bearer("abc"), None);
+        let h = Sha256::digest(b"abc");
+        assert!(token_matches("abc", &h));
+        assert!(!token_matches("abd", &h));
+        assert!(!token_matches("abc", &[]));
+        // Never good for any other route, whatever the token.
+        assert!(!widget_allowed("/api/instances", Some("Bearer abc")));
+        assert!(!widget_allowed("/api/widget/", Some("Bearer abc")));
+        assert!(!widget_allowed(WIDGET_PATH, None));
     }
 
     #[test]

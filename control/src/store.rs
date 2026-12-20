@@ -10,6 +10,7 @@
 //!
 //! All functions are blocking (SQLite + fsync): async code calls them through
 //! `tokio::task::spawn_blocking` (see `api::blocking`).
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -674,6 +675,38 @@ pub fn carrier_codecs_seen(instance: &str) -> anyhow::Result<CarrierCodecs> {
     Ok(out)
 }
 
+/// Inbound SMS and missed calls since local midnight.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DayCounts {
+    pub sms: i64,
+    pub missed: i64,
+}
+
+/// Today's counts per instance (instances without any are absent).
+pub fn counts_today() -> anyhow::Result<HashMap<String, DayCounts>> {
+    with(|c| counts_since_midnight(c))
+}
+
+fn counts_since_midnight(c: &Connection) -> rusqlite::Result<HashMap<String, DayCounts>> {
+    const MIDNIGHT: &str =
+        "CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER)";
+    let mut out: HashMap<String, DayCounts> = HashMap::new();
+    let mut st = c.prepare(&format!(
+        "SELECT instance, COUNT(*), 0 FROM messages
+           WHERE direction='in' AND ts >= {MIDNIGHT} GROUP BY instance
+         UNION ALL
+         SELECT instance, 0, COUNT(*) FROM calls
+           WHERE direction='in' AND status='missed' AND start_ts >= {MIDNIGHT} GROUP BY instance"
+    ))?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let e = out.entry(r.get(0)?).or_default();
+        e.sms += r.get::<_, i64>(1)?;
+        e.missed += r.get::<_, i64>(2)?;
+    }
+    Ok(out)
+}
+
 pub fn delete_calls(instance: &str, ids: &[i64]) -> anyhow::Result<usize> {
     delete_ids("calls", instance, ids)
 }
@@ -685,6 +718,34 @@ pub fn clear_calls(instance: &str) -> anyhow::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn today_counts() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE messages (instance TEXT, direction TEXT, ts INTEGER);
+             CREATE TABLE calls (instance TEXT, direction TEXT, status TEXT, start_ts INTEGER);",
+        )
+        .unwrap();
+        let (t, old) = (now(), now() - 2 * 86400);
+        for (dir, ts) in [("in", t), ("in", t), ("out", t), ("in", old)] {
+            c.execute("INSERT INTO messages VALUES ('1',?,?)", params![dir, ts])
+                .unwrap();
+        }
+        for (i, dir, s, ts) in [
+            ("1", "in", "missed", t),
+            ("2", "in", "missed", t),
+            ("1", "in", "answered", t),
+            ("1", "out", "missed", t),
+            ("1", "in", "missed", old),
+        ] {
+            c.execute("INSERT INTO calls VALUES (?,?,?,?)", params![i, dir, s, ts])
+                .unwrap();
+        }
+        let n = counts_since_midnight(&c).unwrap();
+        assert_eq!(n["1"], DayCounts { sms: 2, missed: 1 });
+        assert_eq!(n["2"], DayCounts { sms: 0, missed: 1 });
+    }
 
     #[test]
     fn call_media_parse_and_speech_codecs() {

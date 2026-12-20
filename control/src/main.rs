@@ -11,6 +11,9 @@
 //!   vowifi-control session-token
 //!                               print a 2-minute WebUI session cookie value for local scripts
 //!                               (install.sh); needs read access to $VOWIFI_DATA/auth.json
+//!   vowifi-control widget-token [--revoke]
+//!                               create (or replace) and print the read-only token for
+//!                               GET /api/widget; --revoke removes it
 //!   vowifi-control sip-accounts [--show-secrets]
 //!                               list every line's external SIP accounts (the default
 //!                               phone-number account is marked; passwords only on request)
@@ -96,16 +99,29 @@ fn main() -> anyhow::Result<()> {
             println!("{}", auth::new_session_ttl(&auth::service_user(), 120)?);
             return Ok(());
         }
+        Some("widget-token") => {
+            match args.get(1).map(String::as_str) {
+                None => println!("{}", auth::new_widget_token()?),
+                Some("--revoke") => {
+                    auth::revoke_widget_token()?;
+                    println!("the widget token was revoked");
+                }
+                Some(other) => {
+                    anyhow::bail!("unknown option {other:?} (usage: widget-token [--revoke])")
+                }
+            }
+            return Ok(());
+        }
         Some("sip-accounts") => {
             print_sip_accounts(args.iter().any(|a| a == "--show-secrets"));
             return Ok(());
         }
         Some("-h" | "--help" | "help") => {
-            println!("usage: vowifi-control [serve | logout-all | session-token | sip-accounts]");
+            println!("usage: vowifi-control [serve | logout-all | session-token | widget-token | sip-accounts]");
             return Ok(());
         }
         Some(other) => anyhow::bail!(
-            "unknown command {other:?} (usage: vowifi-control [serve | logout-all | session-token | sip-accounts])"
+            "unknown command {other:?} (usage: vowifi-control [serve | logout-all | session-token | widget-token | sip-accounts])"
         ),
     }
     let rt = tokio::runtime::Builder::new_multi_thread()

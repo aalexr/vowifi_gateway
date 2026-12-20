@@ -276,13 +276,60 @@ Open `https://<host-ip>:<VOWIFI_PORT>` (default 8443), or your proxy's URL with 
 ### Login
 
 You log in with the **Linux account the gateway runs as**: the user that ran `./install.sh install` and owns the `vowifi-control` user service, and that user's normal Linux password. Change it with `passwd`; there is no separate WebUI password.
-- The login is required from every client, including localhost and the LAN.
+- The login is required from every client, including localhost and the LAN. The one route with a second way in is the read-only [dashboard widget](#dashboard-widget-homepage).
 - **Only the service's own user can log in.** The check goes through PAM. An unprivileged process can only verify its own account's password: `pam_unix` hands the check to the setuid `unix_chkpwd` helper, which refuses other users. Empty passwords are always refused, even if PAM is configured `nullok`. Locked or expired accounts fail too.
 - **PAM stack:** `/etc/pam.d/vowifi` if you create one, otherwise `system-auth` (Fedora/RHEL), otherwise `login`. `VOWIFI_PAM_SERVICE` picks another one. A stack that asks for a second secret (OTP, U2F) is refused, because the form has one password field.
 - **The WebUI password is your Linux password.** Anyone who learns it can also log in to the host (SSH, Cockpit, console) and use `sudo`. Serve the WebUI with a real certificate (Settings → TLS), and on a distro with `pam_faillock`, failed WebUI logins can count toward locking your account.
 - **Sessions:** an HttpOnly, `SameSite=Strict` cookie valid for 30 days. **Log out** is in the sidebar and in Settings. Changing the Linux password does not end existing sessions, so use **Settings → Log out everywhere** or `./install.sh logout-all` after changing it. The session key lives in `$VOWIFI_DATA_DIR/auth.json` (mode 0600).
 - **Throttle:** failed logins are throttled per client (per `/64` for IPv6). After 5 failures the wait doubles from 2 s up to 15 min, on top of PAM's own ~2 s delay per failure.
 - **Engine events:** engines post SMS/call events to `/api/engine/event`, which is not behind the login. Under pasta those requests come from one of the host's own addresses, and the manager accepts the endpoint only from those.
+
+### Dashboard widget (Homepage)
+
+`GET /api/widget` returns a small read-only summary for dashboards such as [Homepage](https://gethomepage.dev): lines online, SMS received and calls missed since midnight (the gateway's time zone), and each line's name and state. It contains no phone numbers, message text or SIM identifiers.
+
+Dashboards can't log in, so the route also accepts a **widget token**, which works nowhere else. Create one (running it again replaces the old token):
+
+```bash
+VOWIFI_DATA=./data control/bin/vowifi-control widget-token
+```
+
+Use your `VOWIFI_DATA_DIR` if you changed it. The token is printed once; only its SHA-256 is stored, in `auth.json`. **Log out everywhere** does not affect it; `widget-token --revoke` removes it. Neither needs a restart.
+
+Pass the token to Homepage as the environment variable `HOMEPAGE_VAR_VOWIFI_TOKEN` and add to `services.yaml`:
+
+```yaml
+- Telephony:
+    - VoWiFi Gateway:
+        href: https://gw.example.com
+        widget:
+          type: customapi
+          url: https://gw.example.com/api/widget
+          refreshInterval: 30000
+          headers:
+            Authorization: "Bearer {{HOMEPAGE_VAR_VOWIFI_TOKEN}}"
+          mappings:
+            - field: summary # "2/2 online"
+              label: Lines
+            - field: sms_today
+              label: SMS today
+              format: number
+            - field: missed_today
+              label: Missed today
+              format: number
+```
+
+For one row per line, use this instead of `mappings` above:
+
+```yaml
+          display: dynamic-list
+          mappings:
+            items: lines
+            name: name
+            label: label # "Working", "No SIM card", …
+```
+
+Homepage fetches the URL from its own server, so that host (or container) must be able to reach it. With `VOWIFI_TLS=off` the gateway listens on loopback only: use the proxy's URL.
 
 Tabs (see [Screenshots](#screenshots) above):
 - **/** (Dashboard) — reader/card status, provision a SIM, engine state per instance
