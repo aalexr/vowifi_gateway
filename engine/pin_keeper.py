@@ -6,7 +6,7 @@ Why: swu_ike's EAP-AKA (IKE) and Asterisk's ims_aka (SIP) both run AUTHENTICATE 
 the USIM, which requires CHV1 verified. Empirically, PIN verification persists at the card
 level across separate PC/SC connections as long as the card stays powered. So we verify
 once, then hold an idle connection open and only re-verify when the card is re-inserted /
-reset. We do NOT poll with SELECTs (that would race with swu_ike/ami_usim APDU sequences,
+reset, or when the host's pcscd restarted (our connection dies with it). We do NOT poll with SELECTs (that would race with swu_ike/ami_usim APDU sequences,
 which pcscd does not serialize as groups).
 
 Config via env (set by entrypoint from /config/instance.json):
@@ -19,17 +19,19 @@ Writes JSON status to $VOWIFI_RUNDIR/pin_status.json:
 States: NO_READER, NO_CARD, PIN_DISABLED, VERIFIED, WRONG_PIN, PIN_BLOCKED, ERROR
 Exit code is always 0 while running; it loops forever. A non-recoverable PIN problem
 (WRONG_PIN / PIN_BLOCKED) is reported in status and the process keeps running so the
-manager can surface it (it will retry on next card insert).
+manager can surface it. A PIN the card rejected is not sent to that card again by this process,
+however often the card or pcscd comes back, unless its tries counter went up in the meantime.
 """
 import json
 import os
 import sys
 import time
 
-from smartcard.System import readers
 from smartcard.util import toBytes, toHexString
 from smartcard.Exceptions import NoCardException, CardConnectionException
 from smartcard.scard import SCardBeginTransaction, SCardEndTransaction, SCARD_LEAVE_CARD
+
+from pcsc_ctx import connection_lost, readers
 
 
 def _hcard(conn):
@@ -68,6 +70,7 @@ class _Tx:
 
 RUNDIR = os.environ.get("VOWIFI_RUNDIR", "/run/vowifi")
 STATUS_PATH = os.path.join(RUNDIR, "pin_status.json")
+_rejected = None  # (iccid, tries_left) of the card that refused USIM_PIN in this process
 MIN_TRIES = 2  # never spend the PIN when only this many attempts remain (avoid PUK lock)
 
 
@@ -193,7 +196,7 @@ try:
         SCARD_SCOPE_USER as _SC_SCOPE_USER, SCARD_SHARE_DIRECT as _SC_SHARE_DIRECT,
         SCARD_LEAVE_CARD as _SC_LEAVE, SCARD_PROTOCOL_T0 as _SC_T0,
         SCARD_PROTOCOL_T1 as _SC_T1, SCARD_ATTR_CHANNEL_ID as _SC_CHANNEL_ID,
-        SCARD_S_SUCCESS as _SC_OK,
+        SCARD_S_SUCCESS as _SC_OK, SCardReleaseContext as _SCRelease,
     )
     _SC_PORT_OK = True
 except Exception:                        # pragma: no cover
@@ -203,7 +206,7 @@ except Exception:                        # pragma: no cover
 def _reader_bus_dev(reader_name):
     if not _SC_PORT_OK:
         return None
-    hcard = None
+    hctx = hcard = None
     try:
         hr, hctx = _SCEstablish(_SC_SCOPE_USER)
         if hr != _SC_OK:
@@ -224,6 +227,11 @@ def _reader_bus_dev(reader_name):
         if hcard is not None:
             try:
                 _SCDisconnect(hcard, _SC_LEAVE)
+            except Exception:
+                pass
+        if hctx is not None:             # else every call leaks one of pcscd's limited contexts
+            try:
+                _SCRelease(hctx)
             except Exception:
                 pass
 
@@ -365,6 +373,7 @@ def _close_others(candidates, keep):
 def ensure_pin(reader_spec, pin):
     """Connect, verify PIN if enabled, return an open connection to HOLD (keeps the card
     powered so PIN stays verified). All card I/O happens inside a transaction."""
+    global _rejected
     r, conn = find_reader(reader_spec)
     if r is None:
         write_status("NO_CARD", reader=str(reader_spec))
@@ -403,11 +412,21 @@ def ensure_pin(reader_spec, pin):
                              detail=f"refusing verify with only {tries} tries left (PUK risk)")
                 return conn
 
+            # Reconnecting (pcscd restart, re-insert) must not spend another try on a PIN this card
+            # already refused. A higher counter means a correct PIN was entered since: allow one.
+            if _rejected and tries <= _rejected[1] and (
+                    not got or not _rejected[0] or got == _rejected[0]):
+                write_status("WRONG_PIN", tries_left=tries, reader=rname,
+                             detail="PIN already rejected by this card; not sent again")
+                return conn
+
             s1, s2 = verify_pin(conn, pin)
             if (s1, s2) == (0x90, 0x00):
+                _rejected = None
                 write_status("VERIFIED", tries_left=3, reader=rname)
                 return conn
             if s1 == 0x63:
+                _rejected = (got, s2 & 0x0F)
                 write_status("WRONG_PIN", tries_left=s2 & 0x0F, reader=rname)
                 return conn
             if (s1, s2) == (0x69, 0x83):
@@ -449,6 +468,14 @@ def main():
             # never disturb the held connection's selected file / PIN state. Every ~60s.
             if idle_ticks >= 12:
                 idle_ticks = 0
+                if connection_lost(conn):
+                    log("pcscd restarted; reconnecting")
+                    try:
+                        conn.disconnect()
+                    except Exception:
+                        pass
+                    conn = None
+                    continue
                 if not _card_present(reader_spec):
                     log("card removed; will re-verify on re-insert")
                     try:

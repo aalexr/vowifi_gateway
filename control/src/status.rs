@@ -50,6 +50,10 @@ pub fn reason(code: &str) -> &'static str {
         "card_mismatch" => {
             "The card in this line's reader is a different SIM — insert this line's SIM."
         }
+        "sim_access" => {
+            "The engine can't access the SIM (card reader or pcscd error). It keeps trying; until \
+             then the line can't renew its registration."
+        }
         "pin_wrong" => "SIM PIN is incorrect.",
         "pin_blocked" => "SIM PIN is blocked — PUK required.",
         "epdg_unresolved" => {
@@ -170,6 +174,22 @@ fn ike_reason(swu_reason: &str, usim_state: &str) -> &'static str {
     }
 }
 
+/// SIM-side fault reported by pin_keeper (pin_status.json `state`), if any. It outranks what
+/// Asterisk says: a registration stays "Registered" until its next re-auth needs the card.
+fn pin_fault(pin_state: Option<&str>) -> Option<(State, &'static str)> {
+    match pin_state {
+        None | Some("NO_CARD") => Some((State::NoCard, "no_card")),
+        // pin_keeper found another SIM (ICCID) in the bound reader and touched nothing.
+        Some("WRONG_CARD") => Some((State::NoCard, "card_mismatch")),
+        // Reader/pcscd trouble; pin_keeper keeps reconnecting. NO_CARD, not a tunnel or IMS
+        // state: apply_health would stop the engine (and any call) after the retry budget.
+        Some("ERROR") => Some((State::NoCard, "sim_access")),
+        Some("WRONG_PIN") => Some((State::PinProblem, "pin_wrong")),
+        Some("PIN_BLOCKED") => Some((State::PinProblem, "pin_blocked")),
+        _ => None,
+    }
+}
+
 pub async fn compute(inst: &Instance, ami: Option<&AmiClient>) -> Status {
     let iid = inst.id.as_str();
     let opt = |v: &Option<String>| {
@@ -192,13 +212,8 @@ pub async fn compute(inst: &Instance, ami: Option<&AmiClient>) -> Status {
     let pin = engine::read_run_json(iid, "pin_status.json").unwrap_or_else(|| json!({}));
     let pstate = pin.get("state").and_then(Value::as_str).map(String::from);
     detail.insert("pin".into(), pin);
-    match pstate.as_deref() {
-        None | Some("NO_CARD") => return Status::new(State::NoCard, "no_card", detail),
-        // pin_keeper found another SIM (ICCID) in the bound reader and touched nothing.
-        Some("WRONG_CARD") => return Status::new(State::NoCard, "card_mismatch", detail),
-        Some("WRONG_PIN") => return Status::new(State::PinProblem, "pin_wrong", detail),
-        Some("PIN_BLOCKED") => return Status::new(State::PinProblem, "pin_blocked", detail),
-        _ => {}
+    if let Some((state, code)) = pin_fault(pstate.as_deref()) {
+        return Status::new(state, code, detail);
     }
 
     if !resolve_epdg(&inst.epdg_fqdn()).await {
@@ -246,7 +261,16 @@ pub async fn compute(inst: &Instance, ami: Option<&AmiClient>) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use super::ike_reason;
+    use super::{State, ike_reason, pin_fault, reason};
+
+    #[test]
+    fn pin_faults() {
+        assert_eq!(pin_fault(Some("VERIFIED")), None);
+        assert_eq!(pin_fault(Some("PIN_DISABLED")), None);
+        assert_eq!(pin_fault(None), Some((State::NoCard, "no_card")));
+        assert_eq!(pin_fault(Some("ERROR")), Some((State::NoCard, "sim_access")));
+        assert!(!reason("sim_access").is_empty());
+    }
 
     #[test]
     fn ike_reasons() {

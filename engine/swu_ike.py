@@ -25,7 +25,6 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from Crypto.Cipher import AES
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from smartcard.System import readers
 from smartcard.util import toHexString,toBytes
 try:
     from smartcard.scard import SCardBeginTransaction, SCardEndTransaction, SCARD_LEAVE_CARD
@@ -36,6 +35,8 @@ except Exception:                     # pragma: no cover
 from CryptoMobile.Milenage import Milenage
 
 from card.USIM import *
+
+from pcsc_ctx import readers   # after the star import: survives a pcscd restart
 
 requests.packages.urllib3.disable_warnings()
 
@@ -6108,6 +6109,10 @@ def _pcsc_hcard(conn):
 
 
 def _read_res_ck_ik_pin(reader_index, rand, autn, pin):
+    # This process outlives pcscd restarts, which can renumber the readers: look the index up
+    # again for every (re)auth instead of trusting the one resolved at startup.
+    reader_index = resolve_reader_index_by_port(
+        os.environ.get("USIM_READER_PORT", "").strip(), reader_index)
     r = readers()
     conn = r[int(reader_index)].createConnection()
     conn.connect()
@@ -6191,7 +6196,7 @@ try:
         SCARD_SCOPE_USER as _SC_SCOPE_USER, SCARD_SHARE_DIRECT as _SC_SHARE_DIRECT,
         SCARD_LEAVE_CARD as _SC_LEAVE, SCARD_PROTOCOL_T0 as _SC_T0,
         SCARD_PROTOCOL_T1 as _SC_T1, SCARD_ATTR_CHANNEL_ID as _SC_CHANNEL_ID,
-        SCARD_S_SUCCESS as _SC_OK,
+        SCARD_S_SUCCESS as _SC_OK, SCardReleaseContext as _SCRelease,
     )
     _SC_PORT_OK = True
 except Exception:                        # pragma: no cover
@@ -6202,7 +6207,7 @@ def _reader_bus_dev(reader_name):
     """(bus, devnum) via SCARD_ATTR_CHANNEL_ID (SHARE_DIRECT, no card / no APDU), or None."""
     if not _SC_PORT_OK:
         return None
-    hcard = None
+    hctx = hcard = None
     try:
         hr, hctx = _SCEstablish(_SC_SCOPE_USER)
         if hr != _SC_OK:
@@ -6223,6 +6228,11 @@ def _reader_bus_dev(reader_name):
         if hcard is not None:
             try:
                 _SCDisconnect(hcard, _SC_LEAVE)
+            except Exception:
+                pass
+        if hctx is not None:             # else every call leaks one of pcscd's limited contexts
+            try:
+                _SCRelease(hctx)
             except Exception:
                 pass
 
