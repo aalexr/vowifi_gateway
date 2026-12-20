@@ -461,6 +461,19 @@ restore_migrated_engines() {
   rm -f "$MIGRATE_RESTART_FILE"
 }
 
+# Where the installed CCID driver is. Distros differ (Fedora/openSUSE: lib64, Debian/Arch: lib), while
+# pcsc-lite's build always defaults to /usr/lib: a pcscd built with the wrong one starts fine but
+# finds no USB reader. Our patched driver (ensure_ccid_host) wins over a distro copy elsewhere.
+pcsc_drivers_dir() {
+  found=""
+  for d in /usr/lib64/pcsc/drivers /usr/lib/pcsc/drivers /usr/lib/*-linux-gnu*/pcsc/drivers; do
+    [ -d "$d/ifd-ccid.bundle" ] || continue
+    if ls "$d"/ifd-ccid.bundle/Contents/.vowifi-ccid-* >/dev/null 2>&1; then found=$d; break; fi
+    [ -n "$found" ] || found=$d
+  done
+  printf '%s' "${found:-/usr/lib/pcsc/drivers}"
+}
+
 ensure_pcscd() {
   # We PIN pcsc-lite to $PCSC_VERSION everywhere (host pcscd + container client libs) so the
   # PC/SC client/server protocol always matches — distro-default versions differ and cause
@@ -478,7 +491,18 @@ ensure_pcscd() {
     missing_unit=1
   fi
 
-  if [ "$installed_ver" = "$PCSC_VERSION" ] && [ "$missing_unit" = 0 ]; then
+  # Builds by older versions of this script used pcsc-lite's default driver directory even where
+  # the distro's driver is elsewhere (see pcsc_drivers_dir) — redo those too.
+  wrong_drivers=""
+  if [ "$installed_ver" = "$PCSC_VERSION" ]; then
+    built_dir=$(pcscd --version 2>&1 | sed -n 's/.*usbdropdir=\([^ ]*\).*/\1/p')
+    if [ -n "$built_dir" ] && [ ! -d "$built_dir/ifd-ccid.bundle" ] \
+       && [ -d "$(pcsc_drivers_dir)/ifd-ccid.bundle" ]; then
+      wrong_drivers=$built_dir
+    fi
+  fi
+
+  if [ "$installed_ver" = "$PCSC_VERSION" ] && [ "$missing_unit" = 0 ] && [ -z "$wrong_drivers" ]; then
     info "host pcscd already at pinned version $PCSC_VERSION"
     PCSC_SOURCE_BUILT=0
   else
@@ -486,6 +510,8 @@ ensure_pcscd() {
     # 2.x, so the distro driver works with our source-built pcscd), plus build deps.
     if [ "$missing_unit" = 1 ]; then
       info "host pcscd $PCSC_VERSION has no system unit (won't start on boot) — rebuilding…"
+    elif [ -n "$wrong_drivers" ]; then
+      info "host pcscd $PCSC_VERSION looks for drivers in $wrong_drivers, but they are in $(pcsc_drivers_dir) — rebuilding…"
     else
       info "host pcscd is '${installed_ver:-none}', pinning to $PCSC_VERSION (building from source)…"
     fi
@@ -577,12 +603,14 @@ ensure_ccid_host() {
 _build_pcsclite_host() {
   # Build + install pcsc-lite $PCSC_VERSION to /usr on the host (client lib + headers + daemon),
   # and install a systemd unit so it runs as the reader daemon. Idempotent.
+  drivers=$(pcsc_drivers_dir)   # the CCID package is installed by now
+  [ -d "$drivers/ifd-ccid.bundle" ] || warn "no CCID driver found in $drivers — pcscd won't see USB readers until one is installed"
   tmp=$(mktemp -d)
   ( cd "$tmp" \
     && { curl -fsSLo pcsc.tar.gz "https://github.com/LudovicRousseau/PCSC/archive/refs/tags/${PCSC_VERSION}.tar.gz" \
          || wget -qO pcsc.tar.gz "https://github.com/LudovicRousseau/PCSC/archive/refs/tags/${PCSC_VERSION}.tar.gz"; } \
     && tar xf pcsc.tar.gz && cd "PCSC-${PCSC_VERSION}" \
-    && meson setup builddir --prefix=/usr -Dpolkit=false -Dsystemdunit=system \
+    && meson setup builddir --prefix=/usr -Dpolkit=false -Dsystemdunit=system -Dusbdropdir="$drivers" \
     && ninja -C builddir && as_root ninja -C builddir install \
   ) || die "failed to build pcsc-lite $PCSC_VERSION from source"
   as_root ldconfig 2>/dev/null || true
@@ -598,7 +626,7 @@ _build_pcsclite_host() {
     as_root rm -f "$u"
   done
   if have systemctl; then as_root systemctl daemon-reload 2>/dev/null || true; fi
-  info "host pcscd built + installed at $PCSC_VERSION"
+  info "host pcscd built + installed at $PCSC_VERSION (drivers: $drivers); a pcscd that is already running keeps the old build until it restarts"
 }
 
 # ------------------------------------------------------------------ image builds
