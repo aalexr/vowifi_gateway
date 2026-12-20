@@ -32,6 +32,7 @@ containerized control plane (both were removed; `install.sh install` migrates su
 - `control/src/auth.rs` — WebUI login with the service user's Linux account (PAM, libpam loaded at runtime), signed session cookie (key in `$VOWIFI_DATA/auth.json`), throttle. `api::require_login` + the `/ws` handler apply it; `/api/auth/*` and the host-address-only `/api/engine/event` stay outside it. WebUI side: `components/common/AuthGate.tsx`.
 - `control/src/ami.rs` — Asterisk AMI client (one session per engine, no internal reconnect: the hub replaces dead clients); `store.rs` — SQLite SMS/call log; `push.rs` — push notifications; `mcc.rs` — MCC→ISO country (PANI header); `status.rs` — status snapshot + IKE failure classification.
 - `engine/entrypoint.sh` — render → PIN keeper → SWu tunnel supervisor → P-CSCF discovery → Asterisk.
+- `engine/healthcheck.py` — container `HEALTHCHECK` (SIM, tunnel, Asterisk, IMS registration); read-only, never touches the card, and nothing acts on it (the manager uses its own status).
 - `engine/render.py` + `engine/templates/*.j2` — `/config/instance.json` → Asterisk configs + `engine.env`.
 - Asterisk changes live in the fork [aalexr/asterisk](https://github.com/aalexr/asterisk), branch `vowifi/20.7.0` (sysmocom/20.7.0 + our commits); `engine/Containerfile` builds it pinned by SHA (`ASTERISK_REF`). Commit there, then bump `ASTERISK_REF`.
 - `engine/evs/` — opt-in EVS codec: `libvocal_evs.c` shim (API in `vocal.h`) over the 3GPP TS 26.443 reference, `build-libvocal.sh` (downloads the 3GPP code at build time; image build arg `EVS_CODEC=1`), `test_libvocal.c` offline round trip. **Never commit or vendor 3GPP EVS source** (patent-pool licensed; README Codecs → EVS).
@@ -57,7 +58,7 @@ cd webui && npm ci && npm run build
 bash -n install.sh engine/entrypoint.sh
 
 # Images
-podman build -t localhost/vowifi/engine engine/        # slow: compiles Asterisk + pcsc-lite
+podman build --format docker -t localhost/vowifi/engine engine/   # docker format keeps HEALTHCHECK; slow: compiles Asterisk + pcsc-lite
 ```
 
 Running for real needs a PC/SC reader, a SIM and carrier access — usually not available to an

@@ -414,7 +414,7 @@ Per-carrier results are in **Tested carriers → Codecs per carrier**.
 - So the code is never committed here, isn't part of the prebuilt Asterisk tarball, and the default image has no EVS. With `EVS_CODEC=1` the engine build downloads it from 3gpp.org on your machine (checksum-pinned), compiles `libvocal.so`, runs an offline encode/decode test, and installs the library to `/usr/lib` in the image. Keep that image to yourself; don't push it to a registry.
 
 To use EVS:
-1. Build the engine image with it, for example by adding `EVS_CODEC=1` to `.env` and running `./install.sh reload --engines`. Plain `podman build --build-arg EVS_CODEC=1 …` works too. This restarts the lines.
+1. Build the engine image with it, for example by adding `EVS_CODEC=1` to `.env` and running `./install.sh reload --engines`. Plain `podman build --format docker --build-arg EVS_CODEC=1 …` works too. This restarts the lines.
 2. Restart the lines. Every line then offers EVS first, and accepts it where the carrier offers it first. EVS worked on O2 DE and Vodafone DE (outgoing calls are answered EVS-only there) and on an outgoing MTS RU call to an iPhone. Beeline RU appends EVS to its offers and ended calls answered with it; with the carrier's order those calls use the caller's codec instead.
 
 On an image without EVS, lines offer AMR-WB and AMR only (logged at engine start as `[render] carrier codecs: no EVS (engine image built without EVS_CODEC=1)`), so a line never negotiates EVS it can't convert.
@@ -617,8 +617,9 @@ The manager then bind-mounts the local `engine/*.py`, `entrypoint.sh` and templa
 
 **Manual build**:
 ```bash
-podman build -t localhost/vowifi/engine engine/
+podman build --format docker -t localhost/vowifi/engine engine/
 ```
+`--format docker` keeps the image's health check; Podman's default OCI format drops it.
 
 **EVS shim** (`engine/evs/`, see **Codecs → EVS**): `libvocal_evs.c` implements the `libvocal.so` API that `codec_vevs` loads (documented in `vocal.h`) on top of the 3GPP reference code; `build-libvocal.sh` downloads that code and builds the library. Without the engine image, `EVS_TEST=1 engine/evs/build-libvocal.sh /tmp/evs-out /tmp/evs-work` builds it on the host (gcc, curl, unzip) and runs the offline round-trip test (`test_libvocal.c`): 16 kHz audio through EVS at 5.9, 9.6, 13.2 and 24.4 kbit/s with DTX, a lost frame, and several instances interleaved and on parallel threads.
 
@@ -634,6 +635,14 @@ REGISTERING → (IMS REGISTER 200 OK) →
 OK
 ```
 `STOPPED` = user-initiated stop. Each transition logs to the engine's journal (`./install.sh logs <id>`) and posts an event to the control plane (state + timestamp in the dashboard). The control plane also polls engine status files (`/run/<id>/status`, bind-mounted from the data dir).
+
+**Container health**: each engine container also reports its own health to Podman, so `podman ps`, `./install.sh status` and container dashboards show `healthy` or `unhealthy`. It is `healthy` when the SIM is usable, the tunnel is up and the line is registered to the IMS. It is checked every 30 s; three failures in a row make it `unhealthy`, and the first 3 minutes after a start count as `starting`. To see the reason:
+
+```bash
+podman inspect vowifi-engine-1 --format '{{range .State.Health.Log}}{{.End}} {{.Output}}{{println}}{{end}}'
+```
+
+It is informational: nothing restarts a container for being `unhealthy`. It can also differ from the dashboard, for example when the reader disappears while the line is still registered (the container turns `unhealthy`, the dashboard shows `OK` until the registration is lost). Images built before this feature report no health; `./install.sh reload --engines` rebuilds the image.
 
 ---
 
