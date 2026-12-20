@@ -706,10 +706,27 @@ impl Hub {
     }
 
     // -------------------------------------------------------------- reader <-> line binding
-    /// The running instance whose pin_keeper reports using this reader NAME.
+    /// The running instance bound to this USB port.
+    async fn find_running_by_port(&self, port: &str) -> Option<Instance> {
+        for i in config::list_instances() {
+            if i.reader_port() == Some(port) && engine::is_running(&i.id).await {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// The running instance using the reader that has this NAME now: by its stable USB port
+    /// binding, else by the name its pin_keeper last reported. The report alone is not enough:
+    /// a pcscd restart can swap two identical readers' names before pin_keeper reconnects.
     pub async fn find_running_by_reader(&self, name: &str) -> Option<Instance> {
         if name.is_empty() {
             return None;
+        }
+        if let Some(port) = blocking(usbreader::ports_by_name).await.remove(name)
+            && let Some(i) = self.find_running_by_port(&port).await
+        {
+            return Some(i);
         }
         for i in config::list_instances() {
             if !engine::is_running(&i.id).await {
@@ -927,6 +944,11 @@ impl Hub {
         if target.is_none() {
             target = config::instance_by_iccid(entry.iccid.as_deref());
         }
+        if target.is_none()
+            && let Some(port) = entry.reader_port.as_deref()
+        {
+            target = self.find_running_by_port(port).await;
+        }
         if target.is_none() {
             // Unknown identity: map by the reader NAME the running engine reports. Guessing
             // "the single running instance" could stop a healthy line on ANOTHER reader.
@@ -954,16 +976,57 @@ impl Hub {
     /// without hammering pcscd.
     pub async fn card_monitor(self: Arc<Self>) {
         let mut first = true;
+        let mut renamed = false; // pcscd was away: names may belong to other readers now
         loop {
             let Some(states) = blocking(card::reader_states).await else {
                 // Transient PC/SC error (pcscd restarting?) — NOT "all readers gone".
                 tracing::debug!("card monitor: PC/SC unavailable, skipping scan");
+                renamed = true;
                 tokio::time::sleep(Duration::from_millis(1200)).await;
                 continue;
             };
             let current: IndexMap<String, card::ReaderPresence> =
                 states.into_iter().map(|s| (s.name.clone(), s)).collect();
             let mut changed = false;
+
+            // Before reading a difference as unplug/removal (which stops the line), rule out that
+            // only the names moved. Ports are looked up just then: that opens every reader.
+            let differs = {
+                let cards = lock(&self.cards);
+                cards.len() != current.len()
+                    || cards.iter().any(|(n, e)| {
+                        current
+                            .get(n)
+                            .is_none_or(|s| s.present != e.present || Some(s.index) != e.index)
+                    })
+            };
+            if !first && (differs || renamed) {
+                let live = blocking(usbreader::ports_by_name).await;
+                // An unresolved reader could be the one an entry moved to: don't guess then.
+                let complete = current.keys().all(|n| live.contains_key(n));
+                let lost = {
+                    let mut cards = lock(&self.cards);
+                    complete
+                        .then(|| reconcile_ports(&cards, &live))
+                        .flatten()
+                        .map(|(new, lost)| {
+                            *cards = new;
+                            lost
+                        })
+                };
+                if let Some(lost) = lost {
+                    tracing::info!("card monitor: pcscd renamed readers, entries follow their USB port");
+                    for mut entry in lost {
+                        // Its name means another reader now: never map it to a line by name.
+                        if entry.matched.is_none() && entry.iccid.is_none() {
+                            entry.name.clear();
+                        }
+                        self.on_card_remove(entry, true).await;
+                    }
+                    changed = true;
+                }
+            }
+            renamed = false;
 
             let gone: Vec<String> = lock(&self.cards)
                 .keys()
@@ -1040,10 +1103,44 @@ impl Hub {
             // Only a completed scan counts (a failed first scan must retry as "first").
             self.scanned.store(true, Ordering::SeqCst);
             first = false;
-            blocking(|| card::wait_for_change(Duration::from_millis(2500))).await;
+            renamed |= !blocking(|| card::wait_for_change(Duration::from_millis(2500))).await;
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+}
+
+/// Move monitor entries to the names their physical readers (USB port) have now. `live`:
+/// {name: port}. None when nothing moved; else the new table, plus the entries with a card whose
+/// reader is gone while its name now belongs to another one. Empty readers are just dropped: they
+/// have no known port, and the scan adds them again under their current name.
+fn reconcile_ports(
+    cards: &IndexMap<String, CardEntry>,
+    live: &HashMap<String, String>,
+) -> Option<(IndexMap<String, CardEntry>, Vec<CardEntry>)> {
+    let name_at = |port: &str| live.iter().find(|(_, p)| *p == port).map(|(n, _)| n.clone());
+    let mut new = IndexMap::new();
+    let mut unmoved = Vec::new();
+    for (name, e) in cards {
+        match e.reader_port.as_deref().and_then(name_at) {
+            Some(now) if now != *name => {
+                let moved = CardEntry { name: now.clone(), ..e.clone() };
+                new.insert(now, moved);
+            }
+            _ => unmoved.push(e.clone()),
+        }
+    }
+    if new.is_empty() {
+        return None;
+    }
+    let mut lost = Vec::new();
+    for e in unmoved {
+        if !new.contains_key(&e.name) {
+            new.insert(e.name.clone(), e);
+        } else if e.present {
+            lost.push(e);
+        }
+    }
+    Some((new, lost))
 }
 
 /// PIN preflight body — the caller holds the reader lock. Blocking.
@@ -1089,6 +1186,39 @@ fn msisdn_from_pau(pau: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entries_follow_their_usb_port() {
+        let entry = |name: &str, present, port: Option<&str>| {
+            let mut e = CardEntry::blank(0, name, present);
+            e.reader_port = port.map(Into::into);
+            (name.to_string(), e)
+        };
+        let live = |v: &[(&str, &str)]| -> HashMap<String, String> {
+            v.iter().map(|(n, p)| (n.to_string(), p.to_string())).collect()
+        };
+        let cards = IndexMap::from([entry("A", true, Some("3-1")), entry("B", false, None)]);
+        assert!(reconcile_ports(&cards, &live(&[("A", "3-1"), ("B", "3-2")])).is_none());
+        assert!(reconcile_ports(&cards, &live(&[])).is_none());
+        // Swapped names: the card stays with its port, nothing counts as removed.
+        let (new, lost) = reconcile_ports(&cards, &live(&[("A", "3-2"), ("B", "3-1")])).unwrap();
+        assert!(new["B"].present && new["B"].name == "B" && !new.contains_key("A"));
+        assert!(lost.is_empty());
+        // Both hold a card: both move.
+        let cards =
+            IndexMap::from([entry("A", true, Some("3-1")), entry("B", true, Some("3-2"))]);
+        let (new, lost) = reconcile_ports(&cards, &live(&[("A", "3-2"), ("B", "3-1")])).unwrap();
+        assert_eq!(new["A"].reader_port.as_deref(), Some("3-2"));
+        assert!(lost.is_empty() && new.len() == 2);
+        // B really unplugged, A renamed to B: only B's old entry is lost.
+        let (new, lost) = reconcile_ports(&cards, &live(&[("B", "3-1")])).unwrap();
+        assert!(new.len() == 1 && new["B"].present);
+        assert_eq!(lost[0].reader_port.as_deref(), Some("3-2"));
+        // A reader without a known port keeps its entry.
+        let cards = IndexMap::from([entry("A", true, Some("3-1")), entry("C", true, None)]);
+        let (new, lost) = reconcile_ports(&cards, &live(&[("B", "3-1")])).unwrap();
+        assert!(new.contains_key("B") && new.contains_key("C") && lost.is_empty());
+    }
 
     #[test]
     fn msisdn_from_pau_values() {

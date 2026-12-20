@@ -59,6 +59,7 @@ export type PinKeeperState =
   | "VERIFIED"
   | "WRONG_PIN"
   | "PIN_BLOCKED"
+  | "PIN_ERROR"
   | "ERROR";
 
 /** Contents of the engine's run/pin_status.json (engine/pin_keeper.py `write_status`). */

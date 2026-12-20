@@ -30,6 +30,7 @@ export SWU_SOURCE SWU_EPDG SWU_APN SWU_MCC SWU_MNC SWU_IMEI SWU_IMEISV SWU_CHILD
 # --- 2. Start PIN keeper and wait for the SIM to be usable ------------------------
 # pin_keeper holds CHV1 verified for ami_usim's SIP IMS-AKA. swu_ike verifies the PIN itself
 # in its own connection for EAP-AKA, so both auth paths work on PIN-enabled SIMs.
+rm -f "$VOWIFI_RUNDIR"/pin_rejected.*   # last run's; the PIN may have changed (see pcsc_ctx.py)
 log "starting pin_keeper (reader=$USIM_READER)..."
 python3 -u /usr/local/bin/pin_keeper.py &
 KEEPER_PID=$!
@@ -39,7 +40,7 @@ wait_pin() {
         st=$(python3 -c "import json;print(json.load(open('$VOWIFI_RUNDIR/pin_status.json'))['state'])" 2>/dev/null || echo "")
         case "$st" in
             VERIFIED|PIN_DISABLED) log "PIN state: $st"; return 0 ;;
-            WRONG_PIN|PIN_BLOCKED) log "PIN problem: $st - continuing (manager will surface)"; return 1 ;;
+            WRONG_PIN|PIN_BLOCKED|PIN_ERROR) log "PIN problem: $st - continuing (manager will surface)"; return 1 ;;
         esac
         sleep 1
     done

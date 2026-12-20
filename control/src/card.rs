@@ -72,12 +72,13 @@ pub fn reader_states() -> Option<Vec<ReaderPresence>> {
 
 /// Block until a reader is plugged/unplugged or a card moves, or until `timeout`.
 /// Event-driven: the current readers plus pcscd's PnP pseudo-reader (which fires on reader-list
-/// changes). Any PC/SC error degrades to a short sleep so the caller's scan loop keeps going.
-pub fn wait_for_change(timeout: Duration) {
+/// changes). Any PC/SC error degrades to a short sleep so the caller's scan loop keeps going,
+/// and returns false: pcscd may have restarted and renamed the readers.
+pub fn wait_for_change(timeout: Duration) -> bool {
     let fallback = timeout.min(Duration::from_millis(1200));
     let Ok(ctx) = context() else {
         std::thread::sleep(fallback);
-        return;
+        return false;
     };
     let mut readers = names(&ctx).unwrap_or_default();
     readers.push(pcsc::PNP_NOTIFICATION().to_owned());
@@ -92,7 +93,7 @@ pub fn wait_for_change(timeout: Duration) {
         Ok(()) | Err(pcsc::Error::Timeout) => {}
         Err(_) => {
             std::thread::sleep(fallback);
-            return;
+            return false;
         }
     }
     // ...the second call blocks until any state differs from that snapshot. The snapshot keeps
@@ -109,7 +110,10 @@ pub fn wait_for_change(timeout: Duration) {
             ReaderState::new(r.name().to_owned(), snapshot)
         })
         .collect();
-    let _ = ctx.get_status_change(timeout, &mut rs);
+    matches!(
+        ctx.get_status_change(timeout, &mut rs),
+        Ok(()) | Err(pcsc::Error::Timeout)
+    )
 }
 
 /// A card connection that ALWAYS ends with an explicit SCardDisconnect. The pcsc crate's own

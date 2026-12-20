@@ -21,7 +21,7 @@ from panoramisk import Manager
 from smartcard.util import toHexString, toBytes
 from smartcard.scard import SCardBeginTransaction, SCardEndTransaction, SCARD_LEAVE_CARD
 
-from pcsc_ctx import readers
+from pcsc_ctx import note_verify, pin_refused, readers
 
 RUNDIR = os.environ.get("VOWIFI_RUNDIR", "/run/vowifi")
 USIM_PIN = os.environ.get("USIM_PIN", "")
@@ -294,9 +294,10 @@ def open_usim(reader_spec):
             except Exception:
                 continue
             with _Tx(conn):
-                if card_is_other_sim(conn):
+                iccid = _read_iccid(conn)
+                if is_other_sim(iccid):
                     pass  # another line's SIM: no PIN, no IMSI probe
-                elif select_adf_usim(conn) and verify_pin(conn):
+                elif select_adf_usim(conn) and verify_pin(conn, iccid):
                     conn.transmit(toBytes("00a40004026f0700"))
                     d, s1, s2 = conn.transmit(toBytes("00b0000009"))
                     if s1 == 0x90 and dec_imsi(bytes(d).hex()) == target:
@@ -331,19 +332,19 @@ def _read_iccid(connection):
     return "".join(y + x for x, y in zip(hx[0::2], hx[1::2])).lower().rstrip("f")
 
 
-def card_is_other_sim(connection):
+def is_other_sim(got):
     """True only on a POSITIVE mismatch: the card's ICCID is readable and isn't this line's
     (USIM_ICCID). Another line's SIM in our reader must never get our PIN VERIFY, which costs
     one of its tries per attempt. Unknown either side -> False (fail open)."""
     want = os.environ.get("USIM_ICCID", "").strip().lower().rstrip("f")
     if not want:
         return False
-    got = _read_iccid(connection)
     return bool(got) and got != want
 
 
-def verify_pin(connection):
-    """Verify CHV1 if a PIN is configured. Idempotent: skips if already verified (9000)."""
+def verify_pin(connection, iccid):
+    """Verify CHV1 if a PIN is configured. Idempotent: skips if already verified (9000). `iccid`
+    is read by the caller beforehand: reading it here would deselect ADF.USIM."""
     if not USIM_PIN or USIM_PIN.lower() in ("none", "disabled", ""):
         return True
     d, s1, s2 = connection.transmit(toBytes("0020000100"))
@@ -352,8 +353,14 @@ def verify_pin(connection):
     if s1 == 0x63 and (s2 & 0x0F) < 2:
         print(f"Refusing PIN verify: only {s2 & 0x0F} tries left", flush=True)
         return False
+    tries = s2 & 0x0F if s1 == 0x63 else None
+    refused = pin_refused(iccid, tries)
+    if refused:
+        print(f"Not sending the PIN again: this card refused it (sw={refused})", flush=True)
+        return False
     body = [ord(c) for c in USIM_PIN] + [0xFF] * (8 - len(USIM_PIN))
     d, s1, s2 = connection.transmit(toBytes("00200001") + [0x08] + body)
+    note_verify(iccid, tries, s1, s2)
     if (s1, s2) == (0x90, 0x00):
         return True
     print(f"PIN verify failed sw={s1:02x}{s2:02x}", flush=True)
@@ -368,13 +375,14 @@ def read_res_ck_ik(reader_spec, rand, autn):
         return res, ck, ik, auts
     try:
         with _Tx(conn):
-            if card_is_other_sim(conn):
+            iccid = _read_iccid(conn)
+            if is_other_sim(iccid):
                 write_status(state="WRONG_CARD", detail="another SIM (ICCID) is in this line's reader")
                 return res, ck, ik, auts
             if not select_adf_usim(conn):
                 write_status(state="NO_CARD", detail="ADF.USIM select failed")
                 return res, ck, ik, auts
-            if not verify_pin(conn):
+            if not verify_pin(conn, iccid):
                 write_status(state="PIN_FAIL")
                 return res, ck, ik, auts
             data, sw1, sw2 = conn.transmit(

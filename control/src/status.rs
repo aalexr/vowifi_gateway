@@ -55,6 +55,10 @@ pub fn reason(code: &str) -> &'static str {
              then the line can't renew its registration."
         }
         "pin_wrong" => "SIM PIN is incorrect.",
+        "pin_error" => {
+            "The SIM answered the PIN check with an unexpected error. The PIN is not sent again \
+             until the line is restarted."
+        }
         "pin_blocked" => "SIM PIN is blocked — PUK required.",
         "epdg_unresolved" => {
             "Can't resolve the carrier's VoWiFi (ePDG) address — the carrier may \
@@ -185,6 +189,8 @@ fn pin_fault(pin_state: Option<&str>) -> Option<(State, &'static str)> {
         // state: apply_health would stop the engine (and any call) after the retry budget.
         Some("ERROR") => Some((State::NoCard, "sim_access")),
         Some("WRONG_PIN") => Some((State::PinProblem, "pin_wrong")),
+        // Unexpected VERIFY status word: unlike ERROR, nothing retries this one.
+        Some("PIN_ERROR") => Some((State::PinProblem, "pin_error")),
         Some("PIN_BLOCKED") => Some((State::PinProblem, "pin_blocked")),
         _ => None,
     }
@@ -269,7 +275,8 @@ mod tests {
         assert_eq!(pin_fault(Some("PIN_DISABLED")), None);
         assert_eq!(pin_fault(None), Some((State::NoCard, "no_card")));
         assert_eq!(pin_fault(Some("ERROR")), Some((State::NoCard, "sim_access")));
-        assert!(!reason("sim_access").is_empty());
+        assert_eq!(pin_fault(Some("PIN_ERROR")), Some((State::PinProblem, "pin_error")));
+        assert!(!reason("sim_access").is_empty() && !reason("pin_error").is_empty());
     }
 
     #[test]

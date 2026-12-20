@@ -514,7 +514,7 @@ the line's own SIM (it may go in any reader: the line follows its ICCID) and sta
 
 **`NO_CARD` — "The engine can't access the SIM (card reader or pcscd error)":**  
 The engine lost its reader or the host's `pcscd`. Calls in progress continue, but the line can't
-re-authenticate until the SIM is reachable. A `pcscd` restart heals by itself, within about a minute,
+re-authenticate until the SIM is reachable. A `pcscd` restart heals by itself, within seconds,
 without restarting the line; a PIN the SIM already refused is not sent again on such a reconnect. If
 it stays, check `systemctl status pcscd` and the reader.
 
