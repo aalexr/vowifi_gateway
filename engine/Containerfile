@@ -75,7 +75,7 @@ RUN cd /tmp && \
 # re-REGISTER, PJSIP_ANSWER_PREFER, DTXFILL). Change
 # Asterisk there, then bump ASTERISK_REF to the new commit. pjproject: sysmocom/2.14, unpatched.
 ARG ASTERISK_REPO=https://github.com/aalexr/asterisk.git
-ARG ASTERISK_REF=826f7fa8aa6039f72ce78f41384564f5e2b50a6f
+ARG ASTERISK_REF=d09149cdb48a22dc87aad007adb5e84c9945b117
 ARG PJPROJECT_REPO=https://gitea.sysmocom.de/sysmocom/pjproject.git
 ARG PJPROJECT_REF=20537ab1e6beb2baf9ec15599e0217a601cf7ce5
 # Prebuilt Asterisk: the fork's VowifiBuild workflow builds every pushed commit on this same
