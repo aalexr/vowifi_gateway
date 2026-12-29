@@ -64,15 +64,29 @@ same => n,Hangup()
 ; Without it chan_pjsip offers in the carrier channel's order (e.g. AMR before PCM);
 ; no endpoint option changes that. SIP clients: AMR-WB, then G.722, as
 ; endpoint-local in pjsip.conf. The browser softphone: Opus first, as its own endpoint.
+; EVS (EVS images) goes in front for SIP clients, but only when this call will run EVS towards
+; the carrier: the first of EVS/AMR-WB/AMR in the carrier's offer is EVS. Then an EVS client
+; gets the carrier's frames without transcoding. Otherwise (MTS RU: no EVS; Beeline RU: EVS
+; appended behind the caller's codecs) EVS would only add a conversion, or pull the carrier
+; leg to an appended codec, which Beeline has rejected.
 [local_offer]
 {% if webrtc_enable %}
 exten => s,1,GotoIf($["${CHANNEL(endpoint)}" = "{{ webrtc_user }}"]?browser)
+{% else %}
+exten => s,1,NoOp()
+{% endif %}
+{% if 'vevs' in ims_codecs %}
+same => n,Set(CARRIER_EVS=${REGEX("^(([^A,]|A[^M,])[^,]*,)*EVS/" ${MASTER_CHANNEL(CARRIER_SDP)})})
+same => n,GotoIf($["${CARRIER_EVS}" = "1"]?evs)
+{% endif %}
 same => n,Set(PJSIP_MEDIA_OFFER(audio)=amrwb,g722,ulaw,alaw,opus,amr)
 same => n,Return()
-same => n(browser),Set(PJSIP_MEDIA_OFFER(audio)=opus,g722,ulaw,alaw)
+{% if 'vevs' in ims_codecs %}
+same => n(evs),Set(PJSIP_MEDIA_OFFER(audio)=vevs,amrwb,g722,ulaw,alaw,opus,amr)
 same => n,Return()
-{% else %}
-exten => s,1,Set(PJSIP_MEDIA_OFFER(audio)=amrwb,g722,ulaw,alaw,opus,amr)
+{% endif %}
+{% if webrtc_enable %}
+same => n(browser),Set(PJSIP_MEDIA_OFFER(audio)=opus,g722,ulaw,alaw)
 same => n,Return()
 {% endif %}
 
@@ -117,7 +131,7 @@ same => n,ExecIf($["${GOSUB_RETVAL}" != ""]?Set(MASTER_CHANNEL(PJSIP_ANSWER_PREF
 ; DTXFILL (fork) fills the pauses, or the client gets 20 ms of noise 6 times a second, heard
 ; as ticking on a FRITZ!Box. Not on a pass-through call: there the client sees the DTX itself.
 {% if passthru_codecs %}
-same => n,ExecIf($["${GOSUB_RETVAL}" = "" | "${EVS_FIXED}" = "1"]?Set(DTX_EVS=${REGEX("(^|,)EVS/" ${MASTER_CHANNEL(CARRIER_SDP)})}))
+same => n,ExecIf($["${GOSUB_RETVAL}" = "" | ("${EVS_FIXED}" = "1" & "${GOSUB_RETVAL}" != "vevs")]?Set(DTX_EVS=${REGEX("(^|,)EVS/" ${MASTER_CHANNEL(CARRIER_SDP)})}))
 {% else %}
 same => n,Set(DTX_EVS=${REGEX("(^|,)EVS/" ${MASTER_CHANNEL(CARRIER_SDP)})})
 {% endif %}
@@ -130,20 +144,25 @@ same => n,Return()
 ; remote_sdp_codecs) gives it ("AMR-WB/16000,G722/8000,..."; a variable, not a Gosub argument,
 ; because of the commas). Returns the Asterisk name of the
 ; carrier codec the client leg will run, or "" when that is not a carrier codec. The client
-; leg takes the first codec of the local allow order (pjsip.conf endpoint-local: amrwb, g722,
-; ulaw, alaw, opus, amr) that the client lists, so AMR-WB wins whenever listed and AMR only
-; when none of the others is.
+; leg takes the first codec of the local allow order (pjsip.conf endpoint-local: vevs on EVS
+; images, amrwb, g722, ulaw, alaw, opus, amr) that the client lists, so EVS wins whenever
+; listed, then AMR-WB, and AMR only when none of the others is.
 [client_codec]
-{% if 'amrwb' in passthru_codecs %}
-exten => s,1,GotoIf($[${REGEX("(^|,)AMR-WB/" ${CODECS})}]?amrwb)
-{% else %}
 exten => s,1,NoOp()
+{% if 'vevs' in ims_codecs %}
+same => n,GotoIf($[${REGEX("(^|,)EVS/" ${CODECS})}]?vevs)
+{% endif %}
+{% if 'amrwb' in passthru_codecs %}
+same => n,GotoIf($[${REGEX("(^|,)AMR-WB/" ${CODECS})}]?amrwb)
 {% endif %}
 {% if 'amr' in passthru_codecs %}
 same => n,GotoIf($[${REGEX("(^|,)(AMR-WB|G722|PCMU|PCMA|[Oo][Pp][Uu][Ss])/" ${CODECS})}]?none)
 same => n,GotoIf($[${REGEX("(^|,)AMR/" ${CODECS})}]?amr)
 {% endif %}
 same => n(none),Return()
+{% if 'vevs' in ims_codecs %}
+same => n(vevs),Return(vevs)
+{% endif %}
 {% if 'amrwb' in passthru_codecs %}
 same => n(amrwb),Return(amrwb)
 {% endif %}
@@ -157,8 +176,12 @@ exten => s,1,Set(MASTER_CHANNEL(CARRIER_SDP)=${CHANNEL(pjsip,remote_sdp_codecs)}
 same => n,Set(MASTER_CHANNEL(CARRIER_BW)=${CHANNEL(pjsip,remote_sdp_bw)})
 same => n,Set(MASTER_CHANNEL(OUR_SDP)=${CHANNEL(pjsip,local_sdp_codecs)})
 {% if 'vevs' in ims_codecs %}
-; see [codec_mt_answered]
-same => n,ExecIf($[${REGEX("^EVS/" ${CHANNEL(pjsip,remote_sdp_codecs)})}]?Set(DTXFILL()=on))
+same => n,Set(CARRIER_EVS=${REGEX("^EVS/" ${CHANNEL(pjsip,remote_sdp_codecs)})})
+; Comfort noise as in [codec_mt_answered], not towards a client that runs EVS itself.
+same => n,ExecIf($["${CARRIER_EVS}" = "1" & "${MASTER_CHANNEL(CLIENT_LEG_EVS)}" != "1"]?Set(DTXFILL()=on))
+; Remember whether this carrier picks EVS from the phone-order offer: it decides the codec of
+; an EVS client's next call, see [from-local].
+same => n,ExecIf($["${IMS_OFFER}" = ""]?Set(GLOBAL(MO_CARRIER_EVS)=${CARRIER_EVS}))
 {% endif %}
 same => n,Return()
 
@@ -207,6 +230,19 @@ same => n,TrySystem(/usr/local/bin/notify.py call_out "{{ dest }}" &)
 ; channel, where [ims_offer] applies it.
 same => n,Set(CODECS=${CHANNEL(pjsip,remote_sdp_codecs)})
 same => n,Gosub(client_codec,s,1)
+{% if 'vevs' in ims_codecs %}
+; An EVS client: the carrier gets the normal phone order (EVS first), so EVS can run end to
+; end. The client's codec has to be chosen now, because its SDP answer often goes out with the
+; carrier's 183, before the dialplan sees the carrier's choice. So go by the last answered
+; call: when the carrier picked something other than EVS there (MTS RU), prefer the client's
+; AMR-WB etc. over EVS (PJSIP_ANSWER_PREFER). EVS until a call has shown otherwise. A wrong
+; guess costs one conversion, and that call corrects it.
+same => n,GotoIf($["${GOSUB_RETVAL}" != "vevs"]?noevs)
+same => n,Set(CLIENT_LEG_EVS=${IF($["${GLOBAL(MO_CARRIER_EVS)}" = "0"]?0:1)})
+same => n,ExecIf($["${CLIENT_LEG_EVS}" = "0"]?Set(PJSIP_ANSWER_PREFER(audio)=amrwb,g722,ulaw,alaw,opus,amr))
+same => n,Goto(dial)
+same => n(noevs),NoOp()
+{% endif %}
 same => n,Set(CLIENT_OPUS=${REGEX("(^|,)[Oo][Pp][Uu][Ss]/" ${CODECS})})
 {% for c in passthru_codecs %}
 same => n,ExecIf($["${GOSUB_RETVAL}" = "{{ c }}" & ${CLIENT_OPUS}]?Set(_IMS_OFFER={{ ([c] + ims_codecs | reject('equalto', c) | list) | join(',') }}))
@@ -225,7 +261,7 @@ same => n,ExecIf($["${GOSUB_RETVAL}" = "{{ c }}" & !${CLIENT_OPUS}]?Set(_IMS_OFF
 ; sip:+7...@realm;user=phone on Beeline). Without it MTS RU treats the user part as a SIP
 ; user name and breaks the call out to the circuit-switched side (9 s setup, AMR 12.2 only).
 ; Set here and not with user_eq_phone, which would also mark SMS MESSAGEs (pjsip.conf).
-same => n,Dial(PJSIP/volte_ims/sip:{{ dest }}@{{ realm }}\;user=phone,{{ ring_timeout }},b(ims_offer^s^1)U(codec_mo_answered^s^1))
+same => n(dial),Dial(PJSIP/volte_ims/sip:{{ dest }}@{{ realm }}\;user=phone,{{ ring_timeout }},b(ims_offer^s^1)U(codec_mo_answered^s^1))
 ; Dial only returns here when the call was NEVER answered (reject/busy/no-answer/congestion);
 ; answered calls are bridged and tear down via BYE, never reaching this line.
 ; Save the REAL disposition for the call log BEFORE overriding the response (PJSIPHangup does

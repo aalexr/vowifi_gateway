@@ -205,6 +205,12 @@ message_context=msg-from-local
 ; shows no incoming-call (Answer/Decline) overlay. The IMS realm is always a valid FQDN.
 from_domain={{ realm }}
 disallow=all
+{% if 'vevs' in ims_codecs %}
+; EVS first (EVS images only) for clients that have it: an EVS carrier call then passes through
+; unconverted. The dialplan keeps it out of the way when the carrier leg won't run EVS: it is
+; offered only on EVS calls ([local_offer]), and on a client's call another codec is preferred
+; when the carrier doesn't pick EVS ([from-local]).
+{% endif %}
 ; Prefer AMR-WB on the local leg, then G.722 (both wideband, 16 kHz audio), then PCM, Opus, AMR.
 ; AMR-WB is a carrier codec too: when the carrier leg also runs AMR-WB and the client takes it,
 ; both legs share one format and Asterisk bridges the frames without transcoding. Otherwise
@@ -216,6 +222,9 @@ disallow=all
 ; a client without either falls back to SIP INFO (dtmf_mode=auto_info below). Opus and AMR stay
 ; as fallbacks for clients that offer nothing else. Keep this list in step with [local_offer] and
 ; [client_codec] in extensions.conf and _LOCAL_CARRIER_CODECS in render.py.
+{% if 'vevs' in ims_codecs %}
+allow=vevs
+{% endif %}
 allow=amrwb
 allow=g722
 allow=ulaw

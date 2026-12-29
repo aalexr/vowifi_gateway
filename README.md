@@ -385,17 +385,22 @@ Each call has two legs, and Asterisk converts between them when their codecs dif
 | Leg | Codecs, in preference order |
 |-----|-----------------------------|
 | Carrier (IMS) | EVS (only on an EVS engine image, see **EVS** below), AMR-WB, AMR: what a phone offers, the same on every line. |
-| External SIP clients | AMR-WB, G.722, PCMU, PCMA, Opus, AMR (the gateway's order wins over the client's) |
+| External SIP clients | EVS (only on an EVS engine image, and only when the carrier leg is expected to run EVS, see **Pass-through**), AMR-WB, G.722, PCMU, PCMA, Opus, AMR (the gateway's order wins over the client's) |
 | Browser softphone | Opus, G.722, PCMU, PCMA |
 
-SIP clients get AMR-WB whenever they offer it, else G.722, even if they list Opus or PCM first. When the carrier call is AMR-WB too, a client on AMR-WB gets it without any conversion; otherwise an AMR-WB or EVS carrier call is converted once and stays wideband (16 kHz) for them. The browser softphone keeps Opus first, for its packet-loss resilience over the internet, and on an EVS call it also gets super-wideband audio (up to 16 kHz audio bandwidth, 32 kHz sampling) when the carrier side has it: the gateway runs EVS at 32 kHz towards Opus and at 16 kHz towards G.722 (**EVS** below). SIP clients don't get Opus per call yet, so for them the 16 kHz codecs AMR-WB and G.722 stay first.
+SIP clients without EVS get AMR-WB whenever they offer it, else G.722, even if they list Opus or PCM first. When the carrier call is AMR-WB too, a client on AMR-WB gets it without any conversion; otherwise an AMR-WB or EVS carrier call is converted once and stays wideband (16 kHz) for them. The browser softphone keeps Opus first, for its packet-loss resilience over the internet, and on an EVS call it also gets super-wideband audio (up to 16 kHz audio bandwidth, 32 kHz sampling) when the carrier side has it: the gateway runs EVS at 32 kHz towards Opus and at 16 kHz towards G.722 (**EVS** below). SIP clients don't get Opus per call yet, so for them the 16 kHz codecs AMR-WB and G.722 stay first.
 
 The carrier codecs aren't a setting: which one a call uses is decided per call, from what the carrier offers or answers.
 
-**Pass-through.** When the local client runs a carrier codec (in practice AMR-WB, e.g. an Android softphone), the gateway steers the carrier leg to that codec, so both legs share one format and Asterisk relays the frames unchanged instead of converting, say, EVS ↔ AMR-WB:
+**Pass-through.** When the local client runs a carrier codec (AMR-WB, e.g. an Android softphone, or EVS), the gateway steers the carrier leg to that codec, so both legs share one format and Asterisk relays the frames unchanged instead of converting, say, EVS ↔ AMR-WB:
 
 - Outgoing calls: the offer to the carrier starts with that codec and leaves EVS out (`AMR-WB, AMR` instead of `EVS, AMR-WB, AMR`). Moving AMR-WB to the front isn't enough: O2 DE answered EVS to an `AMR-WB, EVS, AMR` offer. If the client also offers Opus, EVS stays in the offer after the client's codec (`AMR-WB, EVS, AMR`), because an Opus leg can carry the wider band of an EVS call. Clients on G.722, G.711 or Opus keep the phone order.
 - Incoming calls: when the client that answers uses that codec, the answer to the carrier lists it first. This works where the carrier gets a `180` without SDP and the answer only goes out in the `200 OK`, after the client has answered (O2 DE). Where an early answer (`183`, preconditions) has already fixed the codec, the call is converted as before.
+- EVS clients (EVS engine image), incoming calls: the client is offered EVS first when the call will run EVS, i.e. the carrier's offer lists EVS before AMR-WB and AMR. Otherwise EVS isn't offered to the client at all, because it would only add a conversion. The client's offer carries the carrier's EVS limits (`br`, `bw`).
+- EVS clients, outgoing calls: the carrier gets the normal `EVS, AMR-WB, AMR` offer. The client's codec has to be settled before the carrier's choice is known, so the gateway goes by the line's last answered call that offered EVS first: EVS if the carrier picked it there, else the client's AMR-WB or G.722. After an engine start it assumes EVS. A wrong guess means that one call is converted, and the next one follows the carrier.
+- If the carrier's answer to an outgoing EVS call has a narrower `br` or `bw` than the offer, the client isn't told, and its frames go to the carrier unchanged. Only a client that follows rate requests (CMR) adapts.
+
+EVS on the local leg has been tested offline only (2026-12-29), with simulated clients and carriers; no real SIP client with EVS has been tried.
 
 The far end still decides: a carrier that ignores the order (or an EVS-only peer) gives an EVS call that is converted as usual.
 
@@ -429,7 +434,7 @@ What the gateway offers and answers:
 - Rate requests (CMR) are followed: when the other side asks for a lower bitrate or a narrower band in the CMR byte of its header-full packets, the gateway switches its encoder from the next frame on, within the negotiated `br`/`bw` and never above the rate it started with (which `b=AS` was sized for). Each switch is logged (`EVS: encoder follows CMR …`). Requests for AMR-WB IO or channel-aware mode are ignored, and so are requests sent in RTCP.
 - Not supported: channel-aware mode and sending redundancy.
 
-EVS on the carrier leg is still converted for the local clients (EVS ↔ G.722/Opus/AMR-WB …), like any other carrier codec.
+EVS on the carrier leg is converted for local clients without EVS (EVS ↔ G.722/Opus/AMR-WB …), like any other carrier codec. A SIP client with EVS gets the frames unchanged (**Pass-through** above).
 
 #### Which codecs a carrier supports
 
