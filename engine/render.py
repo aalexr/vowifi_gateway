@@ -121,6 +121,8 @@ _IMS_CODEC_ASTERISK = {"evs": "vevs"}
 _IMS_CODEC_BW = {"evs": 49, "amrwb": 41, "amr": 41}
 # Carrier codecs that are also in the local SIP clients' allow list (pjsip.conf.j2
 # endpoint-local; same Asterisk names). Keep in step with that list.
+# EVS is in that list too (EVS images), but has its own rules in extensions.conf.j2, which
+# test for "vevs" in ims_codecs: it isn't steered to like these two.
 _LOCAL_CARRIER_CODECS = ("amrwb", "amr")
 
 
