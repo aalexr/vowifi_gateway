@@ -23,7 +23,12 @@ same => n,Set(CARRIER_BW=${CHANNEL(pjsip,remote_sdp_bw)})
 same => n,Progress()
 same => n,TrySystem(/usr/local/bin/notify.py call_in "${CALLERID(num)}" &)
 same => n,WaitForPrecondition(10,2000)
-same => n,Ringing()
+; No Ringing() here: Dial() sends the 180 when a client reports ringing, once per call. Our own
+; 180 before it made that a second reliable one (RFC 3262); if the client rang while the first
+; still awaited its PRACK (~0.3 s), pjproject queued it and sent it ahead of the 200 to that
+; PRACK. O2 DE sometimes never PRACKed it, nor ACKed our 200 OK: call answered, caller still
+; hearing ringback (3 calls, 2026-12-25/28). Dial's r option is no substitute, the client's 180
+; is still passed on after it. Cost: no ringback while no client reports ringing.
 {% if dialstr %}
 same => n,Dial({{ dialstr }},60,b(local_offer^s^1)U(codec_mt_answered^s^1))
 same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?done)
